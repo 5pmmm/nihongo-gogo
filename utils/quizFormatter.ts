@@ -356,8 +356,8 @@ export const formatQuestionDisplay = (rawQ: {
 export function renderQuestionSentence(text: string): React.ReactNode {
   if (!text) return null;
 
-  // 拆分 【...】 或 ___ / ＿＿
-  const parts = text.split(/(【[^】]+】|___+|＿＿+)/g);
+  // 拆分 【...】 或 ___ / ＿
+  const parts = text.split(/(【[^】]+】|___+|＿+)/g);
 
   return parts.map((part, index) => {
     if (part.startsWith('【') && part.endsWith('】')) {
@@ -372,7 +372,7 @@ export function renderQuestionSentence(text: string): React.ReactNode {
         inner
       );
     }
-    if (/^(___+|＿＿+)$/.test(part)) {
+    if (/^(___+|＿+)$/.test(part)) {
       return React.createElement(
         'span',
         {

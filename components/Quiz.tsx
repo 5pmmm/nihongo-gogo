@@ -102,7 +102,7 @@ export const Quiz: React.FC<QuizProps> = ({ onExit }) => {
   const cleanOptionText = (text: string) => {
     if (!text) return '';
     return stripCodeArtifacts(text)
-      .replace(/^[A-Da-d1-4][\.\、\s\)\:\-]\s*/, '')
+      .replace(/^(?:[A-Da-d1-4][.、):-]|[①②③④])\s*/, '')
       .replace(/[。\.\s]+$/, '')
       .trim();
   };
@@ -193,8 +193,7 @@ export const Quiz: React.FC<QuizProps> = ({ onExit }) => {
         const isReading =
           q.type === 'reading' ||
           q.subType === 'reading' ||
-          Boolean(q.instruction && q.instruction.includes('文章を読んで')) ||
-          Boolean(q.question && (q.question.includes('筆者') || q.question.includes('文章') || q.question.includes('本文')));
+          (!q.type && Boolean(q.instruction && q.instruction.includes('文章を読んで')));
 
         if (isReading) {
           let ctx = q.context?.trim() || '';
@@ -428,9 +427,9 @@ export const Quiz: React.FC<QuizProps> = ({ onExit }) => {
         {/* Loading Overlay */}
         {loading && (
           <div className="bg-white border border-[#E9ECEF] rounded-2xl p-10 text-center space-y-4 shadow-xs">
-            <Loader message="正在並行生成五大題型專屬模擬測驗..." />
+            <Loader message="正在根據您選擇的學習項目生成專屬模擬測驗..." />
             <p className="text-xs text-[#6C757D]">
-              已拆分為小批次高速請求，確保於時限內完成出題與詳解
+              涵蓋漢字讀音、單字填空、文法助詞、句子排序與短文理解
             </p>
           </div>
         )}
@@ -845,6 +844,9 @@ export const Quiz: React.FC<QuizProps> = ({ onExit }) => {
                     <h4 className="text-[17px] sm:text-[18px] font-bold text-[#2B303A] font-jp leading-relaxed">
                       {renderQuestionSentence(fq.mainQuestion)}
                     </h4>
+                    {fq.readingGuide && (
+                      <p className="text-xs text-[#868E96] font-jp">{fq.readingGuide}</p>
+                    )}
                     {fq.translation && (
                       <p className="text-xs sm:text-sm text-[#6C757D]">{fq.translation}</p>
                     )}
@@ -954,8 +956,7 @@ export const Quiz: React.FC<QuizProps> = ({ onExit }) => {
     formattedQ.subTypeLabel === '文章理解題' ||
     currentQ?.type === 'reading' ||
     currentQ?.subType === 'reading' ||
-    Boolean(currentQ?.instruction && currentQ.instruction.includes('文章を読んで')) ||
-    Boolean(currentQ?.question && (currentQ.question.includes('筆者') || currentQ.question.includes('文章') || currentQ.question.includes('本文')));
+    (!currentQ?.type && Boolean(currentQ?.instruction && currentQ.instruction.includes('文章を読んで')));
 
   // 取得閱讀文章本文
   const readingPassage =
@@ -988,11 +989,6 @@ export const Quiz: React.FC<QuizProps> = ({ onExit }) => {
           <h3 className="text-[18px] sm:text-[20px] font-bold text-[#2B303A] font-jp leading-relaxed">
             {renderQuestionSentence(formattedQ.mainQuestion)}
           </h3>
-          {formattedQ.translation && (
-            <p className="text-xs sm:text-sm text-[#6C757D]">
-              {formattedQ.translation}
-            </p>
-          )}
         </div>
       )}
 
@@ -1013,11 +1009,14 @@ export const Quiz: React.FC<QuizProps> = ({ onExit }) => {
           )}
         </div>
 
-        {formattedQ.readingGuide && (
-          <span className="text-[11px] text-[#868E96] font-jp hidden sm:inline">
-            {formattedQ.readingGuide}
-          </span>
-        )}
+        {formattedQ.readingGuide &&
+          formattedQ.subTypeLabel !== '漢字讀音題' &&
+          formattedQ.subTypeLabel !== '文字拼音題' &&
+          !formattedQ.isOrdering && (
+            <span className="text-[11px] text-[#868E96] font-jp hidden sm:inline">
+              {formattedQ.readingGuide}
+            </span>
+          )}
       </div>
 
       {/* 閱讀文章本文卡片（若為閱讀題且當前未進入左右雙欄時之全面兜底保障） */}

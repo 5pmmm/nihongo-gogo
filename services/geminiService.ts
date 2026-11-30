@@ -437,16 +437,25 @@ const quizSchema = {
       instruction: { type: Type.STRING, description: "JLPT 作答指示語" },
       question: { type: Type.STRING, description: "題幹句子（漢字讀音用【漢字】、填空用 ___、重組用 ①＿＿ ②＿＿ ③★＿＿ ④＿＿）" },
       sentence: { type: Type.STRING, description: "重組題專用：含前置語境與 ①＿＿ ②＿＿ ③★＿＿ ④＿＿" },
+      orderedSegments: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+        description: "僅 ordering 題型必填：依①→②→③→④正確文法順序排列的 4 個純詞段（不可含編號與句尾句號）",
+      },
+      starSlot: {
+        type: Type.INTEGER,
+        description: "僅 ordering 題型必填：★ 所在空格編號（1~4 的整數，例如 3 代表 ③★＿＿）",
+      },
       scrambleItems: {
         type: Type.ARRAY,
         items: { type: Type.STRING },
-        description: "重組題專用：4 個純詞段",
+        description: "重組題專用：4 個打亂順序的純詞段",
       },
       questionReading: { type: Type.STRING, description: "題幹平假名讀音" },
       questionTranslation: { type: Type.STRING, description: "題幹繁體中文翻譯" },
       options: { type: Type.ARRAY, items: { type: Type.STRING }, description: "4 個純文字選項（無 A/1 前綴、無結尾句號）" },
       correctAnswerIndex: { type: Type.INTEGER, description: "正解索引 0~3" },
-      explanation: { type: Type.STRING, description: "繁體中文詳解" },
+      explanation: { type: Type.STRING, description: "繁體中文詳解（請直接引用日文詞句說明，勿寫死選項編號如第1項）" },
     },
     required: [
       "id",
@@ -634,27 +643,181 @@ const buildCompactStudyContext = (items: DailyStudyQuizItem[]): { summaryText: s
   };
 };
 
-const normalizeQuizQuestions = (list: QuizQuestion[]): QuizQuestion[] => {
-  return list.map((q, idx) => {
+const cleanSegmentText = (text: string): string =>
+  String(text || "")
+    .replace(/^(?:[A-Da-d1-4][.、):-]|[①②③④])\s*/, "")
+    .replace(/[。.\s]+$/, "")
+    .trim();
+
+const ORDERING_PERMUTATIONS: number[][] = [
+  [2, 0, 3, 1],
+  [1, 3, 0, 2],
+  [3, 1, 2, 0],
+  [2, 3, 0, 1],
+  [1, 0, 3, 2],
+  [3, 2, 0, 1],
+];
+
+const OPTION_PERMUTATIONS: number[][] = [
+  [1, 2, 3, 0],
+  [2, 0, 1, 3],
+  [3, 1, 0, 2],
+  [0, 3, 2, 1],
+  [2, 3, 1, 0],
+  [1, 3, 0, 2],
+];
+
+const detectStarSlotIndex = (sentenceText: string, declaredSlot?: number): number => {
+  if (/①\s*★/.test(sentenceText)) return 0;
+  if (/②\s*★/.test(sentenceText)) return 1;
+  if (/③\s*★/.test(sentenceText)) return 2;
+  if (/④\s*★/.test(sentenceText)) return 3;
+  if (typeof declaredSlot === "number" && declaredSlot >= 1 && declaredSlot <= 4) {
+    return declaredSlot - 1;
+  }
+  return 2; // 預設第 3 格 ③★＿＿
+};
+
+const normalizeOrderingSlotsInSentence = (rawSentence: string, starSlotIdx: number): string => {
+  const markers = ["①", "②", "③", "④"];
+  let s = String(rawSentence || "").trim();
+  for (let i = 0; i < 4; i++) {
+    const slotPattern = new RegExp(`${markers[i]}\\s*★?\\s*[_＿]*`);
+    const replacement = i === starSlotIdx ? `${markers[i]}★＿＿` : `${markers[i]}＿＿`;
+    if (slotPattern.test(s)) {
+      s = s.replace(slotPattern, replacement);
+    }
+  }
+  return s;
+};
+
+const normalizeQuizQuestions = (list: any[]): QuizQuestion[] => {
+  return list.map((rawQ, idx) => {
+    const q = { ...rawQ };
+    const isOrdering =
+      q.type === "ordering" ||
+      q.subType === "ordering" ||
+      (Array.isArray(q.orderedSegments) && q.orderedSegments.length === 4);
+
+    if (isOrdering) {
+      const baseSentence = String(q.sentence || q.question || "").trim();
+      const starSlotIdx = detectStarSlotIndex(baseSentence, q.starSlot);
+      const normalizedSentence = normalizeOrderingSlotsInSentence(baseSentence, starSlotIdx);
+
+      const orderedSegs: string[] = Array.isArray(q.orderedSegments)
+        ? q.orderedSegments.slice(0, 4).map(cleanSegmentText).filter(Boolean)
+        : [];
+
+      if (orderedSegs.length === 4 && new Set(orderedSegs).size === 4) {
+        // 以 TypeScript 確定性計算打亂順序、★ 處正解與選項索引，徹底消除 LLM 格位與編號錯亂
+        const starAnswerText = orderedSegs[starSlotIdx];
+        const seed = idx + normalizedSentence.length;
+        const perm = ORDERING_PERMUTATIONS[seed % ORDERING_PERMUTATIONS.length];
+        const scrambled = perm.map((pIdx) => orderedSegs[pIdx]);
+        const correctIdx = scrambled.indexOf(starAnswerText);
+
+        const orderSummary = orderedSegs
+          .map((seg) => `${scrambled.indexOf(seg) + 1}（${seg}）`)
+          .join(" → ");
+        const starOptionNum = correctIdx + 1;
+        const combinedPhrase = orderedSegs.join("");
+
+        // 移除模型可能自行寫出而造成矛盾的舊順序/星號句子，保留純文法剖析
+        let cleanExplanation = String(q.explanation || "")
+          .replace(/【?正確順序】?[為是：:]?[^\n。]*[。\n]?/g, "")
+          .replace(/【?★\s*處?正解】?[^\n。]*[。\n]?/g, "")
+          .replace(/★在第[一二三四1-4]位對應[^\n。]*[。\n]?/g, "")
+          .replace(/第\s*[1-4]\s*個?空格[（(]?★[）)]?[^\n。]*[。\n]?/g, "")
+          .trim();
+
+        const verifiedHeader = [
+          `【正確順序】${orderSummary}`,
+          `【★ 處正解】第 ${starSlotIdx + 1} 格（★）應填入「${starOptionNum}. ${starAnswerText}」（組合：${combinedPhrase}）`,
+        ].join("\n");
+
+        return {
+          ...q,
+          id: q.id || `q_ord_${Date.now()}_${idx}`,
+          type: "ordering",
+          subType: "ordering",
+          context: "",
+          sentence: normalizedSentence,
+          question: normalizedSentence,
+          instruction: q.instruction || "★ に入る最もよいものを、1・2・3・4 から一つ選びなさい。",
+          scrambleItems: scrambled,
+          options: scrambled,
+          correctAnswerIndex: correctIdx,
+          answer: correctIdx,
+          explanation: cleanExplanation ? `${verifiedHeader}\n${cleanExplanation}` : verifiedHeader,
+        };
+      }
+
+      // 備援（若未提供 orderedSegments 時仍確保 scrambleItems 與 options 同步）
+      const fallbackScramble = Array.isArray(q.scrambleItems) && q.scrambleItems.length === 4
+        ? q.scrambleItems.map(cleanSegmentText)
+        : Array.isArray(q.options)
+        ? q.options.slice(0, 4).map(cleanSegmentText)
+        : [];
+      const fallbackIdx =
+        typeof q.correctAnswerIndex === "number" && q.correctAnswerIndex >= 0 && q.correctAnswerIndex < fallbackScramble.length
+          ? q.correctAnswerIndex
+          : 0;
+
+      return {
+        ...q,
+        id: q.id || `q_ord_${Date.now()}_${idx}`,
+        type: "ordering",
+        subType: "ordering",
+        context: "",
+        sentence: normalizedSentence,
+        question: normalizedSentence,
+        scrambleItems: fallbackScramble,
+        options: fallbackScramble,
+        correctAnswerIndex: fallbackIdx,
+        answer: fallbackIdx,
+      };
+    }
+
+    // 非排序題（漢字讀音、單字填空、文法助詞、短文理解）
     const cleanOptions = Array.isArray(q.options)
-      ? q.options.slice(0, 4).map((opt) =>
-          String(opt || "")
-            .replace(/^[A-Da-d1-4][.、\s):-]+\s*/, "")
-            .replace(/[。.\s]+$/, "")
-            .trim()
-        )
+      ? q.options.slice(0, 4).map(cleanSegmentText)
       : [];
 
-    const safeIdx =
-      typeof q.correctAnswerIndex === "number" && q.correctAnswerIndex >= 0 && q.correctAnswerIndex < 4
+    const rawIdx =
+      typeof q.correctAnswerIndex === "number"
         ? q.correctAnswerIndex
+        : typeof q.answer === "number"
+        ? q.answer
         : 0;
+    const safeIdx = rawIdx >= 0 && rawIdx < cleanOptions.length ? rawIdx : 0;
+
+    let finalOptions = cleanOptions;
+    let finalIdx = safeIdx;
+
+    // 若 4 個選項皆不重複，安全打亂順序避免 LLM 總是把正解放第 1 項
+    if (cleanOptions.length === 4 && new Set(cleanOptions).size === 4) {
+      const correctText = cleanOptions[safeIdx];
+      const perm = OPTION_PERMUTATIONS[(idx + String(q.question || "").length) % OPTION_PERMUTATIONS.length];
+      finalOptions = perm.map((pIdx) => cleanOptions[pIdx]);
+      finalIdx = finalOptions.indexOf(correctText);
+    }
+
+    // 標準化填空符號並確保非閱讀題不洩漏 context
+    let normalizedQuestion = String(q.question || "").trim();
+    const isReading = q.type === "reading" || q.subType === "reading";
+    if (!isReading && !normalizedQuestion.includes("【")) {
+      normalizedQuestion = normalizedQuestion.replace(/[（(]\s*[)）]/g, "___");
+    }
 
     return {
       ...q,
       id: q.id || `q_${Date.now()}_${idx}`,
-      options: cleanOptions,
-      correctAnswerIndex: safeIdx,
+      type: isReading ? "reading" : q.type === "grammar" ? "grammar" : "vocab",
+      context: isReading ? String(q.context || "").trim() : "",
+      question: normalizedQuestion,
+      options: finalOptions,
+      correctAnswerIndex: finalIdx,
+      answer: finalIdx,
     };
   });
 };
@@ -686,19 +849,23 @@ ${focusNote}
 ${distributionNote}
 
 【各題型規格】
-1. 漢字讀音題 (type:"vocab")：context 留空 ""；instruction 為「下線部の漢字の読み方として最もよいものを、1・2・3・4 から一つ選びなさい。」；question 為完整日文句並以【漢字】標示目標字詞；options 為 4 個平假名。
-2. 單字填空題 (type:"vocab")：context 留空 ""；instruction 為「（　）に入る最もよいものを、1・2・3・4 から一つ選びなさい。」；question 含 ___ 挖空，選出最合文意的單字。
-3. 文法助詞題 (type:"grammar")：context 留空 ""；instruction 為「文の文法として最もよいものを、1・2・3・4 から一つ選びなさい。」；question 含 ___ 挖空，測試助詞、接續詞或動詞變化。
-4. 句子排序題 (type:"ordering")：context 留空 ""；instruction 為「★ に入る最もよいものを、1・2・3・4 から一つ選びなさい。」；sentence 含前置語境與「①＿＿ ②＿＿ ③★＿＿ ④＿＿」，scrambleItems 與 options 為 4 個詞段且語法唯一解（4!=24 僅 1 種順序合法），correctAnswerIndex 指向 ★ 位置。
+1. 漢字讀音題 (type:"vocab")：context 留空 ""；instruction 為「下線部の漢字の読み方として最もよいものを、1・2・3・4 から一つ選びなさい。」；question 為完整日文句並以【漢字】標示目標字詞；options 為 4 個不重複的平假名。
+2. 單字填空題 (type:"vocab")：context 留空 ""；instruction 為「（　）に入る最もよいものを、1・2・3・4 から一つ選びなさい。」；question 含 ___ 挖空，選出最合文意且不重複的單字。
+3. 文法助詞題 (type:"grammar")：context 留空 ""；instruction 為「文の文法として最もよいものを、1・2・3・4 から一つ選びなさい。」；question 含 ___ 挖空，測試助詞、接續詞或動詞變化，干擾項須有明確文法錯誤。
+4. 句子排序題 (type:"ordering")：
+   - context 留空 ""；instruction 為「★ に入る最もよいものを、1・2・3・4 から一つ選びなさい。」。
+   - sentence 含前置語境與「①＿＿ ②＿＿ ③★＿＿ ④＿＿」（若 ★ 在第 2 格則為「①＿＿ ②★＿＿ ③＿＿ ④＿＿」）。
+   - 【唯一解嚴格規範】：4 個詞段在文法與語意上僅能有 1 種合法順序，嚴禁可互相對調的並列詞或無前文的對稱比較句。
+   - 【最重要】：請務必填寫「orderedSegments」，內容必須嚴格按照「①→②→③→④ 正確文法順序」填入 4 個不重複的純詞段（不可加編號與句號），並填寫「starSlot」（1~4 整數，對應 ★ 所在格位）；explanation 只需說明文法接續原因，勿自己寫選項編號或「★對應...」（系統會自動精準計算順序與 ★ 處正解）。
 5. 短文理解題 (type:"reading")：instruction 為「文章を読んで、次の問いに最も適した答えを選びなさい。」；每題 context 必須各自撰寫一篇 80~120 字完全獨立、不同生活或職場主題的日文短文（嚴禁重複相同句型模板），question 針對該短文提問。
 
 【嚴格規定】
-- options 為 4 個純文字選項（禁止 A./1. 等前綴，結尾不可加句號），correctAnswerIndex 為 0~3。
-- 每題必附 questionReading（平假名）、questionTranslation（繁中）與精簡繁體中文 explanation。
+- options 為 4 個不重複純文字選項（禁止 A./1. 等前綴，結尾不可加句號），correctAnswerIndex 為 0~3 並確切指向正解。
+- 每題必附 questionReading（平假名）、questionTranslation（繁中）與精簡繁體中文 explanation（請直接引用正確日文詞彙解釋，勿寫「第1個選項」等編號）。
 - 嚴禁 Emoji 與程式碼字樣（禁止 \\n 字面值與反引號）。
 請直接回傳剛好 ${safeCount} 題的 JSON 陣列。`;
 
-  const generated = await callGeminiJson<QuizQuestion[]>(prompt, quizSchema, "測驗出題", QUIZ_TIMEOUT_MS);
+  const generated = await callGeminiJson<any[]>(prompt, quizSchema, "測驗出題", QUIZ_TIMEOUT_MS);
   if (!Array.isArray(generated) || generated.length === 0) {
     throw new Error("未取得有效測驗題目，請稍後再試。");
   }
