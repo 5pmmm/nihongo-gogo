@@ -1,8 +1,17 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { WordDefinition, GrammarDefinition, ReadingMaterial, AppMode, InputMode } from './types';
 import { fetchWordDefinitions, fetchGrammarDetails, analyzeReadingText } from './services/geminiService';
-import { saveDailySearchRecord, getTodayRecords } from './services/dailyRecordStorage';
+import {
+  saveDailySearchRecord,
+  getTodayRecords,
+  getDailyRecords,
+  RECORDS_UPDATED_EVENT,
+} from './services/dailyRecordStorage';
+import {
+  getBookmarks,
+  BOOKMARKS_UPDATED_EVENT,
+} from './services/bookmarkStorage';
 import { WordCard } from './components/WordCard';
 import { GrammarCard } from './components/GrammarCard';
 import { ReadingView } from './components/ReadingView';
@@ -40,6 +49,27 @@ export const App: React.FC = () => {
   const [grammarList, setGrammarList] = useState<GrammarDefinition[]>([]);
   const [readingResult, setReadingResult] = useState<ReadingMaterial | null>(null);
 
+  // LocalStorage counts
+  const [todayCount, setTodayCount] = useState<number>(() => getTodayRecords().length);
+  const [totalHistoryCount, setTotalHistoryCount] = useState<number>(() => getDailyRecords().length);
+  const [bookmarkCount, setBookmarkCount] = useState<number>(() => getBookmarks().length);
+
+  const refreshCounts = () => {
+    setTodayCount(getTodayRecords().length);
+    setTotalHistoryCount(getDailyRecords().length);
+    setBookmarkCount(getBookmarks().length);
+  };
+
+  useEffect(() => {
+    refreshCounts();
+    window.addEventListener(RECORDS_UPDATED_EVENT, refreshCounts);
+    window.addEventListener(BOOKMARKS_UPDATED_EVENT, refreshCounts);
+    return () => {
+      window.removeEventListener(RECORDS_UPDATED_EVENT, refreshCounts);
+      window.removeEventListener(BOOKMARKS_UPDATED_EVENT, refreshCounts);
+    };
+  }, []);
+
   const handleParse = async () => {
     const trimmed = input.trim();
     if (!trimmed) return;
@@ -54,7 +84,6 @@ export const App: React.FC = () => {
         setGrammarList([]);
         setReadingResult(null);
 
-        // Store into LocalStorage daily search records
         const summary = words.map(w => `${w.word} (${w.meaning})`).join(', ');
         saveDailySearchRecord('WORD', trimmed, summary, words);
       } else if (inputMode === 'GRAMMAR') {
@@ -63,7 +92,6 @@ export const App: React.FC = () => {
         setDefinitions([]);
         setReadingResult(null);
 
-        // Store into LocalStorage daily search records
         const summary = grammar.map(g => `${g.grammarPoint}: ${g.meaning}`).join(', ');
         saveDailySearchRecord('GRAMMAR', trimmed, summary, grammar);
       } else if (inputMode === 'READING') {
@@ -72,10 +100,10 @@ export const App: React.FC = () => {
         setDefinitions([]);
         setGrammarList([]);
 
-        // Store into LocalStorage daily search records
         const summary = reading.title || trimmed.slice(0, 30);
         saveDailySearchRecord('READING', reading.title || '文章解析', summary, reading);
       }
+      refreshCounts();
     } catch (e: any) {
       console.error(e);
       setErrorMessage(e?.message || '解析失敗，請確認網路連線或稍後再試。');
@@ -89,8 +117,6 @@ export const App: React.FC = () => {
     setErrorMessage(null);
   };
 
-  const todayCount = getTodayRecords().length;
-
   const placeholderText = inputMode === 'WORD'
     ? '輸入欲解析的日文單字（多個字請以換行或空格分隔，例如：約束 準備 複雑）...'
     : inputMode === 'GRAMMAR'
@@ -99,28 +125,32 @@ export const App: React.FC = () => {
 
   return (
     <div className="min-h-screen bg-[#F8F9FA] text-[#2B303A] font-sans antialiased selection:bg-[#4F6375]/20 flex flex-col justify-between">
-      {/* Top Navbar: 3 Tabs Only (解析, 測驗, 收藏) */}
+      {/* Top Navbar: 3 Tabs Only (解析, 測驗, 收藏・紀錄) */}
       <header className="sticky top-0 z-40 bg-white/95 backdrop-blur-xs border-b border-[#E9ECEF]">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-2">
           {/* Brand */}
           <div 
             onClick={() => setMode(AppMode.PARSE)}
-            className="flex items-center gap-2.5 cursor-pointer select-none"
+            className="flex items-center gap-2.5 cursor-pointer select-none shrink-0"
           >
             <div className="w-8 h-8 rounded-lg bg-[#2B303A] text-white flex items-center justify-center font-bold text-sm tracking-tighter">
               語
             </div>
-            <h1 className="text-[17px] font-bold text-[#2B303A] tracking-tight">
+            <h1 className="text-[17px] font-bold text-[#2B303A] tracking-tight hidden sm:block">
               日本語ごご！
             </h1>
           </div>
 
-          {/* Navigation Items (3 Tabs Only: 解析, 測驗, 收藏) */}
+          {/* Navigation Items (3 Tabs Only: 解析, 測驗, 收藏・紀錄) */}
           <nav className="flex items-center gap-1">
             {[
               { id: AppMode.PARSE, label: '解析', icon: <ParseIcon /> },
               { id: AppMode.QUIZ, label: '測驗', icon: <QuizIcon /> },
-              { id: AppMode.BOOKMARKS, label: '收藏', icon: <BookmarkIcon /> }
+              {
+                id: AppMode.BOOKMARKS,
+                label: bookmarkCount > 0 ? `收藏・紀錄 (${bookmarkCount})` : '收藏・紀錄',
+                icon: <BookmarkIcon />,
+              },
             ].map(tab => {
               const isActive = mode === tab.id;
               return (
@@ -128,7 +158,7 @@ export const App: React.FC = () => {
                   key={tab.id}
                   type="button"
                   onClick={() => setMode(tab.id)}
-                  className={`px-3.5 py-1.5 sm:px-4 sm:py-2 rounded-xl text-sm font-medium transition-all flex items-center gap-1.5 cursor-pointer active:scale-[0.98] ${
+                  className={`px-3 py-1.5 sm:px-4 sm:py-2 rounded-xl text-xs sm:text-sm font-medium transition-all flex items-center gap-1.5 cursor-pointer active:scale-[0.98] ${
                     isActive
                       ? 'bg-[#2B303A] text-white shadow-xs'
                       : 'text-[#6C757D] hover:text-[#2B303A] hover:bg-[#F1F3F5]'
@@ -208,18 +238,27 @@ export const App: React.FC = () => {
                 )}
 
                 {/* Actions Bar */}
-                <div className="flex items-center justify-between pt-1">
-                  <div className="text-xs text-[#6C757D]">
-                    {todayCount > 0 ? (
-                      <button
-                        type="button"
-                        onClick={() => setMode(AppMode.QUIZ)}
-                        className="hover:text-[#4F6375] hover:underline cursor-pointer"
-                      >
-                        今日已累計 {todayCount} 筆學習紀錄，前往測驗
-                      </button>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <div className="text-xs text-[#6C757D] flex items-center gap-3 flex-wrap">
+                    {todayCount > 0 || totalHistoryCount > 0 ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setMode(AppMode.QUIZ)}
+                          className="hover:text-[#4F6375] hover:underline cursor-pointer"
+                        >
+                          今日 {todayCount} 筆・累計 {totalHistoryCount} 筆歷史紀錄，前往測驗
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setMode(AppMode.BOOKMARKS)}
+                          className="text-[#4F6375] hover:underline cursor-pointer"
+                        >
+                          查看全部歷史紀錄
+                        </button>
+                      </>
                     ) : (
-                      <span>解析成功將自動存入當日紀錄</span>
+                      <span>解析成功將自動寫入儲存日期並永久保存</span>
                     )}
                   </div>
 
@@ -258,7 +297,7 @@ export const App: React.FC = () => {
                       解析結果
                     </h3>
                     <span className="text-xs text-[#6C757D]">
-                      點擊星號可收藏；已同步存入當日紀錄
+                      點擊星號可永久收藏；已記錄日期並保存於本機
                     </span>
                   </div>
 
@@ -266,7 +305,7 @@ export const App: React.FC = () => {
                   {definitions.length > 0 && (
                     <div className="grid gap-4 sm:grid-cols-2 items-start">
                       {definitions.map((item, idx) => (
-                        <WordCard key={item.id || idx} data={item} />
+                        <WordCard key={item.id || idx} data={item} onBookmarkChange={refreshCounts} />
                       ))}
                     </div>
                   )}
@@ -275,7 +314,7 @@ export const App: React.FC = () => {
                   {grammarList.length > 0 && (
                     <div className="grid gap-4 sm:grid-cols-2 items-start">
                       {grammarList.map((item, idx) => (
-                        <GrammarCard key={item.id || idx} data={item} />
+                        <GrammarCard key={item.id || idx} data={item} onBookmarkChange={refreshCounts} />
                       ))}
                     </div>
                   )}
@@ -289,7 +328,7 @@ export const App: React.FC = () => {
             </motion.div>
           )}
 
-          {/* TAB 2: QUIZ (當日學習測驗專區，AI 即時針對性出題，零相依外部題庫) */}
+          {/* TAB 2: QUIZ (學習測驗專區) */}
           {mode === AppMode.QUIZ && (
             <motion.div
               key="quiz"
@@ -302,7 +341,7 @@ export const App: React.FC = () => {
             </motion.div>
           )}
 
-          {/* TAB 3: BOOKMARKS (單字與文法收藏庫) */}
+          {/* TAB 3: BOOKMARKS & RECORDS (單字文法收藏庫與完整歷史紀錄) */}
           {mode === AppMode.BOOKMARKS && (
             <motion.div
               key="bookmarks"
@@ -319,7 +358,7 @@ export const App: React.FC = () => {
 
       {/* Footer */}
       <footer className="border-t border-[#E9ECEF] py-4 px-4 sm:px-6 bg-white/50 text-center text-xs text-[#6C757D]">
-        <span>日本語ごご！ 極簡日文字典與當日學習測驗工具</span>
+        <span>日本語ごご！ 極簡日文字典與永久本機學習紀錄工具</span>
       </footer>
     </div>
   );

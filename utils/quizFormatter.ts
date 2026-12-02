@@ -144,6 +144,14 @@ export const formatQuestionDisplay = (rawQ: {
     extractedInstruction =
       rawInstruction || '★ に入る最もよいものを、1・2・3・4 から一つ選びなさい。';
 
+    // 淨化待重組詞片
+    const cleanScramble = (rawQ.scrambleItems || rawQ.options || []).slice(0, 4).map(item =>
+      stripCodeArtifacts(item)
+        .replace(/^(?:[1-4A-Da-d][.、):-]|[①②③④])\s*/, '')
+        .replace(/[。\.\s]+$/, '')
+        .trim()
+    );
+
     // 取得句子主體（優先取 sentence，若無則取 question）
     let sentenceText = rawSentence || rawQuestion;
 
@@ -151,6 +159,54 @@ export const formatQuestionDisplay = (rawQ: {
     sentenceText = sentenceText.replace(/★\s*に入る最もよいものを[^\n]*選びなさい[。]?/g, '');
     sentenceText = sentenceText.replace(/【\s*[1-4A-Da-d][\.\、\s\)\:\-][^】]*】/g, '');
     sentenceText = sentenceText.replace(/\[\s*[1-4A-Da-d][\.\、\s\)\:\-][^\]]*\]/g, '');
+
+    // 二次防劇透淨化：確保 ①~④ 之間與 ④ 後方絕不殘留任何待排序詞段文字
+    const idx1 = sentenceText.indexOf('①');
+    const idx4 = sentenceText.indexOf('④');
+    if (idx1 !== -1 && idx4 !== -1 && idx4 > idx1) {
+      const starSlot =
+        /①\s*★/.test(sentenceText) ? 0 :
+        /②\s*★/.test(sentenceText) ? 1 :
+        /④\s*★/.test(sentenceText) ? 3 : 2;
+      const slotsStr = ['①', '②', '③', '④']
+        .map((m, i) => (i === starSlot ? `${m}★＿＿` : `${m}＿＿`))
+        .join(' ');
+      const prefix = sentenceText.slice(0, idx1).trim();
+      let suffix = sentenceText
+        .slice(idx4 + 1)
+        .replace(/^\s*★?\s*[_＿]+[\s_＿]*/, '')
+        .replace(/^\s*★\s*/, '')
+        .trim();
+
+      if (suffix && cleanScramble.length > 0) {
+        const m = suffix.match(/^([\s\S]*?)([。．.？！?!]*)$/);
+        const body = (m?.[1] || '').trim();
+        const punct = m?.[2] || '';
+        for (const seg of cleanScramble) {
+          if (!seg) continue;
+          if (body === seg) {
+            suffix = punct;
+            break;
+          }
+          if (seg.length >= 2 && body.startsWith(seg)) {
+            const rest = body.slice(seg.length).trim();
+            suffix = rest ? `${rest}${punct}` : punct;
+            break;
+          }
+          if (seg.length === 1 && body.startsWith(seg) && /^\s/.test(body.slice(1))) {
+            const rest = body.slice(1).trim();
+            suffix = rest ? `${rest}${punct}` : punct;
+            break;
+          }
+        }
+      }
+
+      if (suffix && /^[。．.？！?!]/.test(suffix)) {
+        sentenceText = `${prefix ? prefix + ' ' : ''}${slotsStr}${suffix}`;
+      } else {
+        sentenceText = [prefix, slotsStr, suffix].filter(Boolean).join(' ');
+      }
+    }
 
     // 提取前置情境（例如「（駅の改札が混雑中なので、）」）
     const contextMatch = sentenceText.match(/^([（(][^）)]+[）)])\s*([\s\S]*)$/);
@@ -160,14 +216,6 @@ export const formatQuestionDisplay = (rawQ: {
     } else {
       mainQuestion = sentenceText.replace(/\n+/g, ' ').trim();
     }
-
-    // 淨化待重組詞片
-    const cleanScramble = (rawQ.scrambleItems || []).map(item =>
-      stripCodeArtifacts(item)
-        .replace(/^[1-4A-Da-d][\.\、\s\)\:\-]\s*/, '')
-        .replace(/[。\.\s]+$/, '')
-        .trim()
-    );
 
     return {
       instruction: extractedInstruction,

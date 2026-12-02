@@ -2,7 +2,15 @@ import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { QuizQuestion, WordDefinition, GrammarDefinition } from '../types';
 import { generateDailyStudyQuiz, DailyStudyQuizItem } from '../services/geminiService';
-import { getTodayRecords, DailySearchItem } from '../services/dailyRecordStorage';
+import {
+  getTodayRecords,
+  getDailyRecords,
+  getRecordsWithinDays,
+  getRelativeDateBadge,
+  formatDateSlash,
+  RECORDS_UPDATED_EVENT,
+  DailySearchItem,
+} from '../services/dailyRecordStorage';
 import { getBookmarks } from '../services/bookmarkStorage';
 import { saveQuizResult } from '../services/quizStorage';
 import { Loader } from './Loader';
@@ -25,6 +33,7 @@ interface QuizProps {
 
 export const Quiz: React.FC<QuizProps> = ({ onExit }) => {
   // Lobby States
+  const [sourceScope, setSourceScope] = useState<'TODAY' | 'WEEK' | 'ALL' | 'BOOKMARKS'>('ALL');
   const [dailyItems, setDailyItems] = useState<DailySearchItem[]>([]);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [customInput, setCustomInput] = useState<string>('');
@@ -47,35 +56,62 @@ export const Quiz: React.FC<QuizProps> = ({ onExit }) => {
   const playSessionRef = useRef<number>(0);
   const articlePassagesRef = useRef<{ [key: string]: string }>({});
 
-  // Load today's records on mount
+  const loadRecordsByScope = (scope: 'TODAY' | 'WEEK' | 'ALL' | 'BOOKMARKS') => {
+    setErrorMessage(null);
+    if (scope === 'BOOKMARKS') {
+      const bms = getBookmarks();
+      if (bms.length === 0) {
+        setDailyItems([]);
+        setSelectedIds(new Set());
+        setErrorMessage('收藏庫目前暫無項目，請先在解析結果點擊星號收藏或切換至歷史紀錄。');
+        return;
+      }
+      const converted: DailySearchItem[] = bms.map((bm) => ({
+        id: `bm-${bm.id}`,
+        date: bm.savedDate || '收藏庫',
+        type: bm.type,
+        term: bm.title,
+        summary: (bm.data as any).meaning || '',
+        timestamp: bm.savedAt,
+        data: [bm.data as any],
+      }));
+      setDailyItems(converted);
+      setSelectedIds(new Set(converted.slice(0, 20).map((c) => c.id)));
+      return;
+    }
+
+    const list =
+      scope === 'TODAY'
+        ? getTodayRecords()
+        : scope === 'WEEK'
+        ? getRecordsWithinDays(7)
+        : getDailyRecords();
+
+    setDailyItems(list);
+    setSelectedIds(new Set(list.slice(0, 20).map((item) => item.id)));
+  };
+
+  // Default to ALL historical records (newest to oldest) so past weeks/months are immediately visible
   useEffect(() => {
-    loadStudyRecords();
+    setSourceScope('ALL');
+    loadRecordsByScope('ALL');
   }, []);
 
+  useEffect(() => {
+    const handleSyncUpdate = () => {
+      loadRecordsByScope(sourceScope);
+    };
+    window.addEventListener(RECORDS_UPDATED_EVENT, handleSyncUpdate);
+    return () => window.removeEventListener(RECORDS_UPDATED_EVENT, handleSyncUpdate);
+  }, [sourceScope]);
+
   const loadStudyRecords = () => {
-    const today = getTodayRecords();
-    setDailyItems(today);
-    // By default, select all today's items
-    setSelectedIds(new Set(today.map(item => item.id)));
+    loadRecordsByScope(sourceScope);
   };
 
   const handleLoadBookmarks = () => {
-    const bms = getBookmarks();
-    if (bms.length === 0) {
-      alert('收藏庫目前暫無項目。');
-      return;
-    }
-    const converted: DailySearchItem[] = bms.map((bm) => ({
-      id: `bm-${bm.id}`,
-      date: '收藏庫',
-      type: bm.type,
-      term: bm.title,
-      summary: (bm.data as any).meaning || '',
-      timestamp: bm.savedAt,
-      data: [bm.data as any]
-    }));
-    setDailyItems(converted);
-    setSelectedIds(new Set(converted.map(c => c.id)));
+    setSourceScope('BOOKMARKS');
+    loadRecordsByScope('BOOKMARKS');
   };
 
   const toggleSelectId = (id: string) => {
@@ -366,7 +402,7 @@ export const Quiz: React.FC<QuizProps> = ({ onExit }) => {
       (ans, idx) => ans === (questions[idx].correctAnswerIndex ?? questions[idx].answer ?? 0)
     ).length;
     saveQuizResult({
-      date: new Date().toISOString().slice(0, 10),
+      date: formatDateSlash(Date.now()),
       totalQuestions: questions.length,
       correctCount,
       scorePercentage: Math.round((correctCount / questions.length) * 100),
@@ -501,7 +537,7 @@ export const Quiz: React.FC<QuizProps> = ({ onExit }) => {
 
             {/* Items selection card */}
             <div className="bg-white border border-[#E9ECEF] rounded-2xl p-5 sm:p-6 space-y-4 shadow-xs">
-              <div className="flex items-center justify-between pb-3 border-b border-[#E9ECEF]">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#E9ECEF]">
                 <div className="flex items-center gap-2">
                   <h3 className="text-base font-bold text-[#2B303A]">
                     選擇學習項目
@@ -510,7 +546,29 @@ export const Quiz: React.FC<QuizProps> = ({ onExit }) => {
                     (已選 {selectedIds.size} / {dailyItems.length})
                   </span>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {[
+                    { id: 'ALL' as const, label: '全部歷史' },
+                    { id: 'WEEK' as const, label: '近 7 天' },
+                    { id: 'TODAY' as const, label: '今日' },
+                    { id: 'BOOKMARKS' as const, label: '收藏庫' },
+                  ].map(tab => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => {
+                        setSourceScope(tab.id);
+                        loadRecordsByScope(tab.id);
+                      }}
+                      className={`text-xs font-medium px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
+                        sourceScope === tab.id
+                          ? 'bg-[#2B303A] text-white'
+                          : 'text-[#6C757D] hover:text-[#2B303A] hover:bg-[#F1F3F5]'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
                   {dailyItems.length > 0 && (
                     <button
                       type="button"
@@ -520,13 +578,6 @@ export const Quiz: React.FC<QuizProps> = ({ onExit }) => {
                       {selectedIds.size === dailyItems.length ? '全部取消' : '全選'}
                     </button>
                   )}
-                  <button
-                    type="button"
-                    onClick={handleLoadBookmarks}
-                    className="text-xs text-[#6C757D] hover:text-[#2B303A] font-medium px-2.5 py-1 rounded hover:bg-[#F1F3F5] transition-colors cursor-pointer"
-                  >
-                    載入收藏
-                  </button>
                 </div>
               </div>
 
@@ -536,10 +587,14 @@ export const Quiz: React.FC<QuizProps> = ({ onExit }) => {
                     記
                   </div>
                   <p className="text-sm text-[#2B303A] font-medium">
-                    今天尚未有查詢紀錄
+                    {sourceScope === 'TODAY'
+                      ? '今天尚未有查詢紀錄'
+                      : sourceScope === 'BOOKMARKS'
+                      ? '收藏庫目前尚無項目'
+                      : '此時間範圍內尚無紀錄'}
                   </p>
                   <p className="text-xs text-[#6C757D] max-w-sm mx-auto leading-relaxed">
-                    請先在【解析】分頁中查詢單字、文法或文章，系統會自動儲存到當日紀錄，也可以點擊上方「載入收藏」使用收藏庫題目進行測驗。
+                    請先在【解析】分頁查詢單字、文法或文章，或切換上方範圍至「全部歷史」／「收藏庫」挑選過去累積的項目。
                   </p>
                 </div>
               ) : (
@@ -592,9 +647,14 @@ export const Quiz: React.FC<QuizProps> = ({ onExit }) => {
                           </div>
                         </div>
 
-                        <span className="text-[11px] text-[#ADB5BD] shrink-0">
-                          {item.date}
-                        </span>
+                        <div className="text-right shrink-0">
+                          <span className="text-[11px] text-[#6C757D] block">
+                            {item.date}
+                          </span>
+                          <span className="text-[10px] text-[#ADB5BD]">
+                            {getRelativeDateBadge(item.date)}
+                          </span>
+                        </div>
                       </div>
                     );
                   })}

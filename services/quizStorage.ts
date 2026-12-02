@@ -1,9 +1,10 @@
 import { QuizQuestion } from '../types';
+import { formatDateSlash } from './dailyRecordStorage';
 
 export interface SavedQuizResult {
   id: string;
   timestamp: number;
-  date: string;
+  date: string; // YYYY/MM/DD
   totalQuestions: number;
   correctCount: number;
   scorePercentage: number;
@@ -11,6 +12,13 @@ export interface SavedQuizResult {
 }
 
 const QUIZ_HISTORY_KEY = 'nihongo_gogo_quiz_history_v1';
+export const QUIZ_HISTORY_UPDATED_EVENT = 'nihongo_quiz_history_updated';
+
+const emitQuizHistoryUpdated = () => {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(QUIZ_HISTORY_UPDATED_EVENT));
+  }
+};
 
 // Helper predicate functions supporting both category and subType
 export const isListeningQuestion = (q: QuizQuestion): boolean =>
@@ -30,19 +38,26 @@ export const isGrammarReadingQuestion = (q: QuizQuestion): boolean =>
 
 export const saveQuizResult = (result: Omit<SavedQuizResult, 'id' | 'timestamp'>): SavedQuizResult => {
   const all = getQuizHistory();
+  const now = Date.now();
+  const normalizedDate = result.date
+    ? result.date.replace(/-/g, '/')
+    : formatDateSlash(now);
+
   const newEntry: SavedQuizResult = {
     ...result,
-    id: `quiz-res-${Date.now()}`,
-    timestamp: Date.now()
+    date: normalizedDate,
+    id: `quiz-res-${now}`,
+    timestamp: now,
   };
   all.unshift(newEntry);
   if (typeof window !== 'undefined') {
     try {
-      localStorage.setItem(QUIZ_HISTORY_KEY, JSON.stringify(all.slice(0, 50)));
+      localStorage.setItem(QUIZ_HISTORY_KEY, JSON.stringify(all));
     } catch (e) {
       console.error('Failed to save quiz result:', e);
     }
   }
+  emitQuizHistoryUpdated();
   return newEntry;
 };
 
@@ -52,7 +67,18 @@ export const getQuizHistory = (): SavedQuizResult[] => {
     const raw = localStorage.getItem(QUIZ_HISTORY_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((item: any) => {
+        const ts = typeof item?.timestamp === 'number' ? item.timestamp : Date.now();
+        const rawDate = typeof item?.date === 'string' ? item.date.replace(/-/g, '/') : formatDateSlash(ts);
+        return {
+          ...item,
+          timestamp: ts,
+          date: /^[0-9]{4}\/[0-9]{2}\/[0-9]{2}$/.test(rawDate) ? rawDate : formatDateSlash(ts),
+        };
+      })
+      .sort((a, b) => b.timestamp - a.timestamp);
   } catch (e) {
     console.error('Failed to read quiz history:', e);
     return [];

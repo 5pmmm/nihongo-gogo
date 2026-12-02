@@ -436,7 +436,10 @@ const quizSchema = {
       context: { type: Type.STRING, description: "僅 reading 題型填寫 80~120 字獨立日文短文，其餘題型留空字串" },
       instruction: { type: Type.STRING, description: "JLPT 作答指示語" },
       question: { type: Type.STRING, description: "題幹句子（漢字讀音用【漢字】、填空用 ___、重組用 ①＿＿ ②＿＿ ③★＿＿ ④＿＿）" },
-      sentence: { type: Type.STRING, description: "重組題專用：含前置語境與 ①＿＿ ②＿＿ ③★＿＿ ④＿＿" },
+      sentence: {
+        type: Type.STRING,
+        description: "重組題專用：含前置語境 + 緊鄰的「①＿＿ ②＿＿ ③★＿＿ ④＿＿」+ 選填句尾結語（絕對不可將選項詞段寫在 ①②③④ 之間或 ④ 後方）",
+      },
       orderedSegments: {
         type: Type.ARRAY,
         items: { type: Type.STRING },
@@ -652,7 +655,7 @@ const cleanSegmentText = (text: string): string =>
 const ORDERING_PERMUTATIONS: number[][] = [
   [2, 0, 3, 1],
   [1, 3, 0, 2],
-  [3, 1, 2, 0],
+  [3, 0, 1, 2],
   [2, 3, 0, 1],
   [1, 0, 3, 2],
   [3, 2, 0, 1],
@@ -678,17 +681,78 @@ const detectStarSlotIndex = (sentenceText: string, declaredSlot?: number): numbe
   return 2; // 預設第 3 格 ③★＿＿
 };
 
-const normalizeOrderingSlotsInSentence = (rawSentence: string, starSlotIdx: number): string => {
-  const markers = ["①", "②", "③", "④"];
-  let s = String(rawSentence || "").trim();
-  for (let i = 0; i < 4; i++) {
-    const slotPattern = new RegExp(`${markers[i]}\\s*★?\\s*[_＿]*`);
-    const replacement = i === starSlotIdx ? `${markers[i]}★＿＿` : `${markers[i]}＿＿`;
-    if (slotPattern.test(s)) {
-      s = s.replace(slotPattern, replacement);
+const stripLeakedSegmentFromTail = (tail: string, segments: string[]): string => {
+  const trimmed = tail.trim();
+  if (!trimmed) return "";
+  const matchPunct = trimmed.match(/^([\s\S]*?)([。．.？！?!]*)$/);
+  const body = (matchPunct?.[1] || "").trim();
+  const punct = matchPunct?.[2] || "";
+
+  for (const seg of segments) {
+    if (!seg) continue;
+    if (body === seg) {
+      return punct;
+    }
+    if (seg.length >= 2 && body.startsWith(seg)) {
+      const rest = body.slice(seg.length).trim();
+      return rest ? `${rest}${punct}` : punct;
+    }
+    if (seg.length === 1 && body.startsWith(seg) && /^\s/.test(body.slice(1))) {
+      const rest = body.slice(1).trim();
+      return rest ? `${rest}${punct}` : punct;
     }
   }
-  return s;
+  return trimmed;
+};
+
+const sanitizeOrderingSentence = (
+  rawSentence: string,
+  starSlotIdx: number,
+  segments: string[]
+): string => {
+  const markers = ["①", "②", "③", "④"];
+  const slotsStr = markers
+    .map((m, i) => (i === starSlotIdx ? `${m}★＿＿` : `${m}＿＿`))
+    .join(" ");
+
+  let s = String(rawSentence || "").trim();
+  // 先清除模型誤塞的選項清單或指示語
+  s = s.replace(/★\s*に入る最もよいものを[^\n]*選びなさい[。]?/g, "");
+  s = s.replace(/【\s*[1-4A-Da-d][.、\s):-][^】]*】/g, "");
+  s = s.replace(/\[\s*[1-4A-Da-d][.、\s):-][^\]]*\]/g, "");
+
+  const idx1 = s.indexOf("①");
+  const idx4 = s.indexOf("④");
+
+  if (idx1 !== -1 && idx4 !== -1 && idx4 > idx1) {
+    const prefix = s.slice(0, idx1).trim();
+    // 截斷 ④ 及其後的 ★、底線與空白，取得句尾部分
+    const after4Raw = s
+      .slice(idx4 + 1)
+      .replace(/^\s*★?\s*[_＿]+[\s_＿]*/, "")
+      .replace(/^\s*★\s*/, "")
+      .trim();
+
+    // 嚴格檢查句尾是否不小心洩漏了第 4 格或任何待排序選項文字
+    const cleanSuffix = stripLeakedSegmentFromTail(after4Raw, segments);
+
+    // ① 與 ④ 之間強制僅保留緊鄰的 4 個空格，絕不允許出現詞段文字
+    const parts: string[] = [];
+    if (prefix) parts.push(prefix);
+    parts.push(slotsStr);
+    if (cleanSuffix) {
+      if (/^[。．.？！?!]/.test(cleanSuffix)) {
+        return `${parts.join(" ")}${cleanSuffix}`;
+      }
+      parts.push(cleanSuffix);
+    }
+    return parts.join(" ");
+  }
+
+  // 若格式異常找不到 ①~④，安全重建僅含前置語境與 4 格的題幹
+  const cleanedNoSlots = s.replace(/[①②③④★_＿]/g, " ").replace(/\s+/g, " ").trim();
+  if (!cleanedNoSlots) return `${slotsStr}。`;
+  return `${slotsStr}。`;
 };
 
 const normalizeQuizQuestions = (list: any[]): QuizQuestion[] => {
@@ -702,11 +766,24 @@ const normalizeQuizQuestions = (list: any[]): QuizQuestion[] => {
     if (isOrdering) {
       const baseSentence = String(q.sentence || q.question || "").trim();
       const starSlotIdx = detectStarSlotIndex(baseSentence, q.starSlot);
-      const normalizedSentence = normalizeOrderingSlotsInSentence(baseSentence, starSlotIdx);
 
       const orderedSegs: string[] = Array.isArray(q.orderedSegments)
         ? q.orderedSegments.slice(0, 4).map(cleanSegmentText).filter(Boolean)
         : [];
+
+      const fallbackScramble =
+        Array.isArray(q.scrambleItems) && q.scrambleItems.length === 4
+          ? q.scrambleItems.map(cleanSegmentText)
+          : Array.isArray(q.options)
+          ? q.options.slice(0, 4).map(cleanSegmentText)
+          : [];
+
+      const segmentsForLeakCheck = orderedSegs.length === 4 ? orderedSegs : fallbackScramble;
+      const normalizedSentence = sanitizeOrderingSentence(
+        baseSentence,
+        starSlotIdx,
+        segmentsForLeakCheck
+      );
 
       if (orderedSegs.length === 4 && new Set(orderedSegs).size === 4) {
         // 以 TypeScript 確定性計算打亂順序、★ 處正解與選項索引，徹底消除 LLM 格位與編號錯亂
@@ -752,12 +829,7 @@ const normalizeQuizQuestions = (list: any[]): QuizQuestion[] => {
         };
       }
 
-      // 備援（若未提供 orderedSegments 時仍確保 scrambleItems 與 options 同步）
-      const fallbackScramble = Array.isArray(q.scrambleItems) && q.scrambleItems.length === 4
-        ? q.scrambleItems.map(cleanSegmentText)
-        : Array.isArray(q.options)
-        ? q.options.slice(0, 4).map(cleanSegmentText)
-        : [];
+      // 備援（若未提供 orderedSegments 時仍確保 scrambleItems 與 options 同步且不洩漏文字）
       const fallbackIdx =
         typeof q.correctAnswerIndex === "number" && q.correctAnswerIndex >= 0 && q.correctAnswerIndex < fallbackScramble.length
           ? q.correctAnswerIndex
@@ -854,7 +926,8 @@ ${distributionNote}
 3. 文法助詞題 (type:"grammar")：context 留空 ""；instruction 為「文の文法として最もよいものを、1・2・3・4 から一つ選びなさい。」；question 含 ___ 挖空，測試助詞、接續詞或動詞變化，干擾項須有明確文法錯誤。
 4. 句子排序題 (type:"ordering")：
    - context 留空 ""；instruction 為「★ に入る最もよいものを、1・2・3・4 から一つ選びなさい。」。
-   - sentence 含前置語境與「①＿＿ ②＿＿ ③★＿＿ ④＿＿」（若 ★ 在第 2 格則為「①＿＿ ②★＿＿ ③＿＿ ④＿＿」）。
+   - sentence 必須為「前置語境 ＋ 緊鄰的 ①＿＿ ②＿＿ ③★＿＿ ④＿＿ ＋（選填句尾結語）」的標準空白格式（例如：「お祝いの席で ①＿＿ ②＿＿ ③★＿＿ ④＿＿ 食べられます。」）。
+   - 【防劇透鐵則】：絕對禁止將 orderedSegments 的詞段文字填入 ①、②、③★、④ 之間或 ④ 的後方（例如嚴禁寫成「①＿＿ 静かに ②＿＿ する ③★＿＿ ひつようが ④＿＿ ある。」）。
    - 【唯一解嚴格規範】：4 個詞段在文法與語意上僅能有 1 種合法順序，嚴禁可互相對調的並列詞或無前文的對稱比較句。
    - 【最重要】：請務必填寫「orderedSegments」，內容必須嚴格按照「①→②→③→④ 正確文法順序」填入 4 個不重複的純詞段（不可加編號與句號），並填寫「starSlot」（1~4 整數，對應 ★ 所在格位）；explanation 只需說明文法接續原因，勿自己寫選項編號或「★對應...」（系統會自動精準計算順序與 ★ 處正解）。
 5. 短文理解題 (type:"reading")：instruction 為「文章を読んで、次の問いに最も適した答えを選びなさい。」；每題 context 必須各自撰寫一篇 80~120 字完全獨立、不同生活或職場主題的日文短文（嚴禁重複相同句型模板），question 針對該短文提問。
