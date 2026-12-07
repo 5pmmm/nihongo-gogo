@@ -881,6 +881,12 @@ export const Quiz: React.FC<QuizProps> = ({ onExit }) => {
                     <div className="p-4 bg-[#F8F9FA] border border-[#E9ECEF] rounded-xl text-[17px] font-bold text-[#2B303A] font-jp leading-relaxed">
                       {renderQuestionSentence(fq.mainQuestion)}
                     </div>
+                    {fq.readingGuide && (
+                      <p className="text-xs text-[#868E96] font-jp">{fq.readingGuide}</p>
+                    )}
+                    {fq.translation && (
+                      <p className="text-xs sm:text-sm text-[#6C757D]">中文句意：{fq.translation}</p>
+                    )}
 
                     {fq.scrambleItems && fq.scrambleItems.length > 0 && (
                       <div className="space-y-1">

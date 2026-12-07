@@ -180,25 +180,31 @@ export const formatQuestionDisplay = (rawQ: {
 
       if (suffix && cleanScramble.length > 0) {
         const m = suffix.match(/^([\s\S]*?)([。．.？！?!]*)$/);
-        const body = (m?.[1] || '').trim();
+        let body = (m?.[1] || '').trim();
         const punct = m?.[2] || '';
-        for (const seg of cleanScramble) {
-          if (!seg) continue;
-          if (body === seg) {
-            suffix = punct;
-            break;
-          }
-          if (seg.length >= 2 && body.startsWith(seg)) {
-            const rest = body.slice(seg.length).trim();
-            suffix = rest ? `${rest}${punct}` : punct;
-            break;
-          }
-          if (seg.length === 1 && body.startsWith(seg) && /^\s/.test(body.slice(1))) {
-            const rest = body.slice(1).trim();
-            suffix = rest ? `${rest}${punct}` : punct;
-            break;
+        let changed = true;
+        while (changed && body) {
+          changed = false;
+          for (const seg of cleanScramble) {
+            if (!seg) continue;
+            if (body === seg) {
+              body = '';
+              changed = true;
+              break;
+            }
+            if (seg.length >= 2 && body.startsWith(seg)) {
+              body = body.slice(seg.length).replace(/^[、,\s]+/, '').trim();
+              changed = true;
+              break;
+            }
+            if (seg.length === 1 && body.startsWith(seg) && /^\s/.test(body.slice(1))) {
+              body = body.slice(1).trim();
+              changed = true;
+              break;
+            }
           }
         }
+        suffix = body ? `${body}${punct}` : punct;
       }
 
       if (suffix && /^[。．.？！?!]/.test(suffix)) {
