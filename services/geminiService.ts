@@ -438,12 +438,12 @@ const quizSchema = {
       question: { type: Type.STRING, description: "題幹句子（漢字讀音用【漢字】、填空用 ___、重組用 ①＿＿ ②＿＿ ③★＿＿ ④＿＿）" },
       sentence: {
         type: Type.STRING,
-        description: "重組題專用：含前置語境 + 緊鄰的「①＿＿ ②＿＿ ③★＿＿ ④＿＿」+ 完整句尾結語（參考文章時須保留原文章完整句首與句尾，絕不可擅自斷句加上句號，亦不可將選項詞段寫在 ①②③④ 之間或洩漏於 ④ 後方）",
+        description: "重組題專用：含前置語境 + 緊鄰的「①＿＿ ②＿＿ ③★＿＿ ④＿＿」+ 完整句尾結語（不可與 orderedSegments 重複動詞或字詞，參考文章時須保留原文章完整句首與句尾，絕不可擅自斷句加上句號，亦不可將選項詞段寫在 ①②③④ 之間或洩漏於 ④ 後方）",
       },
       orderedSegments: {
         type: Type.ARRAY,
         items: { type: Type.STRING },
-        description: "僅 ordering 題型必填：依①→②→③→④正確文法順序排列的 4 個互異純詞段（不可重複、不可含編號與句尾句號）",
+        description: "僅 ordering 題型必填：依①→②→③→④正確文法順序排列的 4 個互異純詞段（不可重複、不可含編號與句尾句號、不可與題幹前後文重複相同動詞）",
       },
       starSlot: {
         type: Type.INTEGER,
@@ -454,17 +454,22 @@ const quizSchema = {
         items: { type: Type.STRING },
         description: "重組題專用：4 個互異且打亂順序的純詞段",
       },
-      questionReading: { type: Type.STRING, description: "完整句子的平假名讀音（重組題請填寫完整還原後全句的讀音）" },
-      questionTranslation: { type: Type.STRING, description: "完整句子的繁體中文翻譯（重組題請務必填寫完整還原後全句的繁體中文翻譯）" },
+      verifiedFullSentence: {
+        type: Type.STRING,
+        description: "將正確答案（或4個順序詞段）直接代入題幹後形成的完整日文句，用以確保無漏字（如缺少して）、無重複動詞（如買って買いました）且文法完全正確",
+      },
+      questionReading: { type: Type.STRING, description: "完整句子的平假名讀音（重組題與填空題請填寫完整還原後全句的讀音）" },
+      questionTranslation: { type: Type.STRING, description: "完整句子的繁體中文翻譯（重組題與填空題請務必填寫完整還原後全句的繁體中文翻譯）" },
       options: { type: Type.ARRAY, items: { type: Type.STRING }, description: "4 個內容完全互異且不可重複的純文字選項（禁止出現任何兩個相同選項，無 A/1 前綴、無結尾句號）" },
       correctAnswerIndex: { type: Type.INTEGER, description: "正解索引 0~3" },
-      explanation: { type: Type.STRING, description: "繁體中文詳解（排序題請務必用繁體中文詳細說明各詞段間的文法接續與語意邏輯；請直接引用日文詞句說明，勿寫死選項編號如第1項）" },
+      explanation: { type: Type.STRING, description: "繁體中文詳解（排序題請僅寫純日文結構與文法接續解析，嚴禁寫出選項編號 1~4 或 ★ 位置，系統會統一產生標準格式）" },
     },
     required: [
       "id",
       "type",
       "instruction",
       "question",
+      "verifiedFullSentence",
       "questionReading",
       "questionTranslation",
       "options",
@@ -910,10 +915,20 @@ const deduplicateAndShuffleOptions = (
 };
 
 const detectStarSlotIndex = (sentenceText: string, declaredSlot?: number): number => {
-  if (/①\s*★/.test(sentenceText)) return 0;
-  if (/②\s*★/.test(sentenceText)) return 1;
-  if (/③\s*★/.test(sentenceText)) return 2;
-  if (/④\s*★/.test(sentenceText)) return 3;
+  if (/①\s*★|★\s*①/.test(sentenceText)) return 0;
+  if (/②\s*★|★\s*②/.test(sentenceText)) return 1;
+  if (/③\s*★|★\s*③/.test(sentenceText)) return 2;
+  if (/④\s*★|★\s*④/.test(sentenceText)) return 3;
+
+  if (sentenceText.includes("★")) {
+    const markers = ["①", "②", "③", "④"];
+    const present = markers.map((m) => sentenceText.includes(m));
+    const missingIdx = present.findIndex((has) => !has);
+    if (missingIdx !== -1 && present.filter(Boolean).length === 3) {
+      return missingIdx;
+    }
+  }
+
   if (typeof declaredSlot === "number" && declaredSlot >= 1 && declaredSlot <= 4) {
     return declaredSlot - 1;
   }
@@ -1050,6 +1065,78 @@ const assembleOrderingSentence = (
   return parts.join(" ");
 };
 
+const preventOrderingDuplicateVerb = (
+  orderedSegs: string[],
+  suffix: string
+): string => {
+  if (orderedSegs.length !== 4 || !suffix) return suffix;
+  const s3 = orderedSegs[3];
+  let cleanSuffix = suffix.trim();
+
+  // 1. 清除邊界重複助詞（如「を」+「を...」）
+  if (s3.endsWith("を") && cleanSuffix.startsWith("を")) {
+    cleanSuffix = cleanSuffix.slice(1).trim();
+  }
+
+  // 2. 處理サ變動詞重複（如「勉強して」＋「勉強しています。」→「勉強して」＋「います。」）
+  const suruTeMatch = s3.match(/([\u4E00-\u9FFF]{1,4})して$/);
+  if (suruTeMatch) {
+    const k = suruTeMatch[1];
+    if (cleanSuffix.startsWith(`${k}しています`) || cleanSuffix.startsWith(`${k}している`) || cleanSuffix.startsWith(`${k}していた`) || cleanSuffix.startsWith(`${k}していました`)) {
+      return cleanSuffix.slice(k.length + 2).trim();
+    }
+    const suruEndMatch = cleanSuffix.match(new RegExp(`^${escapeRegExp(k)}し(ます|ました|ません|ませんでした|た|る)([。．.？！?!]*)$`));
+    if (suruEndMatch) {
+      const form = suruEndMatch[1];
+      const punct = suruEndMatch[2] || "。";
+      const mapForm: Record<string, string> = {
+        ます: "います",
+        ました: "いました",
+        ません: "いません",
+        ませんでした: "いませんでした",
+        た: "いた",
+        る: "いる",
+      };
+      return `${mapForm[form] || "います"}${punct}`;
+    }
+  }
+
+  // 3. 處理一般動詞て形與句尾動詞重複（如「買って」＋「買いました。」→「買って」＋「いました。」）
+  const teVerbMatch = s3.match(/([\u4E00-\u9FFF]{1,3})(?:って|いて|いで|して|んで|びて|みて|ぎて|えて|けて|せて|ねて|べて|めて|れて|て|で)$/);
+  if (teVerbMatch) {
+    const k = teVerbMatch[1];
+    const dupVerbMatch = cleanSuffix.match(
+      new RegExp(`^${escapeRegExp(k)}[あ-ん]{0,4}?(います|いました|いません|いませんでした|ます|ました|ません|ませんでした|る|た|ない|なかった)([。．.？！?!]*)$`)
+    );
+    if (dupVerbMatch) {
+      const ending = dupVerbMatch[1];
+      const punct = dupVerbMatch[2] || "。";
+      if (ending === "ます" || ending === "います") return `います${punct}`;
+      if (ending === "ました" || ending === "いました") return `いました${punct}`;
+      if (ending === "ません" || ending === "いません") return `いません${punct}`;
+      if (ending === "ませんでした" || ending === "いませんでした") return `いませんでした${punct}`;
+      if (ending === "た") return `いた${punct}`;
+      if (ending === "る") return `いる${punct}`;
+      if (ending === "ない") return `いない${punct}`;
+      if (ending === "なかった") return `いなかった${punct}`;
+    }
+  }
+
+  // 4. 若 s3 本身已是結尾動詞（如「買いました」），而句尾重複出現同動詞，保留句尾標點即可
+  const finiteVerbMatch = s3.match(/([\u4E00-\u9FFF]{1,3})[あ-ん]{0,4}(?:ます|ました|ません|ませんでした|です|でした)$/);
+  if (finiteVerbMatch) {
+    const k = finiteVerbMatch[1];
+    const dupFinite = cleanSuffix.match(
+      new RegExp(`^${escapeRegExp(k)}[あ-ん]{0,5}(?:ます|ました|ません|ませんでした|です|でした)([。．.？！?!]*)$`)
+    );
+    if (dupFinite) {
+      return dupFinite[1] || "。";
+    }
+  }
+
+  return cleanSuffix;
+};
+
 const sanitizeOrderingSentence = (
   rawSentence: string,
   starSlotIdx: number,
@@ -1068,36 +1155,36 @@ const sanitizeOrderingSentence = (
   s = s.replace(/【\s*[1-4A-Da-d][.、\s):-][^】]*】/g, "");
   s = s.replace(/\[\s*[1-4A-Da-d][.、\s):-][^\]]*\]/g, "");
 
-  const idx1 = s.indexOf("①");
-  const idx4 = s.indexOf("④");
+  // 支援以 ★ 取代 ①②③④ 的格式（例如：①＿＿ ②＿＿ ★＿＿ ④＿＿）
+  if (s.includes("★") && s.includes("①")) {
+    const firstMark = s.indexOf("①");
+    const lastMarkerIdx = Math.max(s.indexOf("④"), s.indexOf("★"));
+    if (firstMark !== -1 && lastMarkerIdx > firstMark) {
+      let prefix = s.slice(0, firstMark).trim();
+      const afterRaw = s
+        .slice(lastMarkerIdx + 1)
+        .replace(/^\s*★?\s*[_＿]+[\s_＿]*/, "")
+        .replace(/^\s*★\s*/, "")
+        .trim();
 
-  if (idx1 !== -1 && idx4 !== -1 && idx4 > idx1) {
-    let prefix = s.slice(0, idx1).trim();
-    // 截斷 ④ 及其後的 ★、底線與空白，取得句尾部分
-    const after4Raw = s
-      .slice(idx4 + 1)
-      .replace(/^\s*★?\s*[_＿]+[\s_＿]*/, "")
-      .replace(/^\s*★\s*/, "")
-      .trim();
+      let cleanSuffix = stripLeakedSegmentFromTail(afterRaw, segments);
 
-    // 嚴格檢查句尾是否不小心洩漏了第 4 格或任何待排序選項文字
-    let cleanSuffix = stripLeakedSegmentFromTail(after4Raw, segments);
-
-    // 若題目參考自文章，優先依原文章完整句子還原（不擅自斷句）
-    if (segments.length === 4) {
-      const recovered = recoverSentenceFromArticles(segments, prefix, cleanSuffix, articleTexts);
-      if (recovered.matched) {
-        prefix = recovered.prefix;
-        cleanSuffix = recovered.suffix;
-      } else if (!cleanSuffix || /^[。．.]+$/.test(cleanSuffix)) {
-        const expSuffix = recoverSuffixFromExplanation(segments, rawExplanation);
-        if (expSuffix) {
-          cleanSuffix = expSuffix;
+      if (segments.length === 4) {
+        const recovered = recoverSentenceFromArticles(segments, prefix, cleanSuffix, articleTexts);
+        if (recovered.matched) {
+          prefix = recovered.prefix;
+          cleanSuffix = recovered.suffix;
+        } else if (!cleanSuffix || /^[。．.]+$/.test(cleanSuffix)) {
+          const expSuffix = recoverSuffixFromExplanation(segments, rawExplanation);
+          if (expSuffix) {
+            cleanSuffix = expSuffix;
+          }
         }
+        cleanSuffix = preventOrderingDuplicateVerb(segments, cleanSuffix);
       }
-    }
 
-    return assembleOrderingSentence(prefix, slotsStr, cleanSuffix);
+      return assembleOrderingSentence(prefix, slotsStr, cleanSuffix);
+    }
   }
 
   // 若格式異常找不到 ①~④，安全重建僅含前置語境與 4 格的題幹
@@ -1116,35 +1203,80 @@ const reconstructFullSentence = (normalizedSentence: string, combinedPhrase: str
 };
 
 const cleanOrderingGrammarExplanation = (rawExplanation: string): string => {
-  const lines = String(rawExplanation || "")
-    .split(/\n+/)
+  const chunks = String(rawExplanation || "")
+    .split(/(?:\n+|(?<=[。！？]))/)
     .map((l) => l.trim())
     .filter(Boolean);
 
   const kept: string[] = [];
-  for (const line of lines) {
-    // 僅移除可能與系統計算編號衝突的純編號順序行，保留所有中文文法剖析與句意解釋
-    if (/^【?(?:正確順序|★\s*處?正解|完整句子|中文翻譯)】?[:：]?$/.test(line)) continue;
-    if (/^【?正確順序】?[為是：:]?\s*[1-4①②③④]/.test(line) && line.length < 55) continue;
-    if (/^【?★\s*處?正解】?[：:]?\s*(?:第\s*[1-4]|選項\s*[1-4]|[1-4]\.)/.test(line) && line.length < 55) continue;
-    if (/^★在第[一二三四1-4]位對應/.test(line)) continue;
+  for (const chunk of chunks) {
+    // 嚴格剔除所有與順序編號或 ★ 位置相關的陳述，徹底杜絕解析與計算結果矛盾
+    if (/^【?(?:正確順序|★\s*(?:處?正解|正確答案)|完整句子|整句讀音|中文翻譯|文法解析)】?[:：]?$/.test(chunk)) continue;
+    if (/(?:★|星號|正確順序|正確答案)/.test(chunk)) continue;
+    if (/第\s*[1-4一二三四]\s*[格個位項]/.test(chunk)) continue;
+    if (/(?:選項|編號)\s*[1-4A-Da-d①②③④]/.test(chunk)) continue;
+    if (/(?:[1-4①②③④][^→。\n]*→\s*){2,}/.test(chunk)) continue;
 
-    let cleanedLine = line
-      .replace(/^【?正確順序】?[為是：:]?\s*(?:[1-4①②③④][^→。\n]*→\s*){2,}[1-4①②③④][^。\n]*[。]?\s*/, "")
-      .replace(/^【?★\s*處?正解】?[：:]?\s*第\s*[1-4]\s*個?格?[（(]?★[）)]?[^。\n]*[。]?\s*/, "")
+    const cleanedChunk = chunk
+      .replace(/^【?文法解析】?[:：]?\s*/, "")
       .trim();
 
-    if (cleanedLine) {
-      kept.push(cleanedLine);
+    if (cleanedChunk) {
+      kept.push(cleanedChunk);
     }
   }
 
-  return kept.join("\n").trim();
+  return kept.join("").trim();
+};
+
+const verifyAndRepairBlankQuestion = (
+  questionText: string,
+  correctOption: string,
+  verifiedSentenceRaw: string
+): string => {
+  const verified = cleanSegmentText(verifiedSentenceRaw).replace(/\s+/g, "");
+  if (!verified || !questionText.includes("___")) return questionText;
+
+  const parts = questionText.split(/___+/);
+  if (parts.length !== 2) return questionText;
+
+  const leftRaw = parts[0];
+  const rightRaw = parts[1];
+  const leftNorm = leftRaw.replace(/\s+/g, "");
+  const rightNorm = rightRaw.replace(/[。．.\s]+$/g, "").replace(/\s+/g, "");
+  const optNorm = correctOption.replace(/\s+/g, "");
+
+  if (!leftNorm || !rightNorm || !optNorm) return questionText;
+
+  if (verified.startsWith(leftNorm)) {
+    const restAfterLeft = verified.slice(leftNorm.length);
+    const rightPos = restAfterLeft.lastIndexOf(rightNorm);
+    if (rightPos >= 0) {
+      const middle = restAfterLeft.slice(0, rightPos);
+      // 若 verifiedFullSentence 顯示選項與右側題幹之間漏了字（例如「を」與「いる」之間漏了「して」），自動補回題幹右側
+      if (middle.length > optNorm.length && middle.startsWith(optNorm)) {
+        const missingSuffix = middle.slice(optNorm.length);
+        if (missingSuffix.length <= 6) {
+          return `${leftRaw.trimEnd()} ___ ${missingSuffix}${rightRaw.trimStart()}`;
+        }
+      }
+      if (middle.length > optNorm.length && middle.endsWith(optNorm)) {
+        const missingPrefix = middle.slice(0, middle.length - optNorm.length);
+        if (missingPrefix.length <= 6) {
+          return `${leftRaw.trimEnd()}${missingPrefix} ___ ${rightRaw.trimStart()}`;
+        }
+      }
+    }
+  }
+
+  return questionText;
 };
 
 const normalizeQuizQuestions = (list: any[], articleTexts: string[] = []): QuizQuestion[] => {
   return list.map((rawQ, idx) => {
     const q = { ...rawQ };
+    delete q.verifiedFullSentence;
+
     const isOrdering =
       q.type === "ordering" ||
       q.subType === "ordering" ||
@@ -1182,30 +1314,38 @@ const normalizeQuizQuestions = (list: any[], articleTexts: string[] = []): QuizQ
         const scrambled = perm.map((pIdx) => orderedSegs[pIdx]);
         const correctIdx = scrambled.indexOf(starAnswerText);
 
+        // 格式：編號(選項1) → 編號(選項2) → 編號(選項3)★ → 編號(選項4)
         const orderSummary = orderedSegs
-          .map((seg) => `${scrambled.indexOf(seg) + 1}（${seg}）`)
+          .map((seg, slotIdx) => {
+            const optNum = scrambled.indexOf(seg) + 1;
+            return slotIdx === starSlotIdx ? `${optNum}(${seg})★` : `${optNum}(${seg})`;
+          })
           .join(" → ");
         const starOptionNum = correctIdx + 1;
         const combinedPhrase = orderedSegs.join("");
         const fullRestoredSentence = reconstructFullSentence(normalizedSentence, combinedPhrase);
+        const readingText = String(q.questionReading || "").trim();
         const translationText = String(q.questionTranslation || "").trim();
 
         const cleanGrammarNote = cleanOrderingGrammarExplanation(String(q.explanation || ""));
         const finalGrammarNote =
           cleanGrammarNote ||
-          `依序將「${orderedSegs.join("」＋「")}」按日語修飾與助詞接續順序組合，即可構成自然完整的語句「${fullRestoredSentence}」。`;
+          `依日語修飾與助詞接續順序排列為「${orderedSegs.join("」→「")}」，組成完整句子「${fullRestoredSentence}」，其中第 ${starSlotIdx + 1} 格（★）應填入「${starOptionNum}. ${starAnswerText}」。`;
 
         const explanationLines: string[] = [
-          `【完整句子】${fullRestoredSentence}`,
+          `【完整句子】：${fullRestoredSentence}`,
         ];
-        if (translationText) {
-          explanationLines.push(`【中文翻譯】${translationText}`);
+        if (readingText) {
+          explanationLines.push(`【整句讀音】：${readingText}`);
         }
-        explanationLines.push(`【正確順序】${orderSummary}`);
+        if (translationText) {
+          explanationLines.push(`【中文翻譯】：${translationText}`);
+        }
+        explanationLines.push(`【正確順序】：${orderSummary}`);
         explanationLines.push(
-          `【★ 處正解】第 ${starSlotIdx + 1} 格（★）應填入「${starOptionNum}. ${starAnswerText}」`
+          `【★ 正確答案】：第 ${starSlotIdx + 1} 格（★）為「${starOptionNum}. ${starAnswerText}」`
         );
-        explanationLines.push(`【中文解析】${finalGrammarNote}`);
+        explanationLines.push(`【文法解析】：${finalGrammarNote}`);
 
         return {
           ...q,
@@ -1216,6 +1356,7 @@ const normalizeQuizQuestions = (list: any[], articleTexts: string[] = []): QuizQ
           sentence: normalizedSentence,
           question: normalizedSentence,
           instruction: q.instruction || "★ に入る最もよいものを、1・2・3・4 から一つ選びなさい。",
+          questionReading: readingText,
           questionTranslation: translationText,
           scrambleItems: scrambled,
           options: scrambled,
@@ -1225,24 +1366,34 @@ const normalizeQuizQuestions = (list: any[], articleTexts: string[] = []): QuizQ
         };
       }
 
-      // 備援（若未提供 orderedSegments 時仍確保 scrambleItems 與 options 同步、不重複且附中文解釋）
+      // 備援（若未提供 orderedSegments 時仍遵循統一格式與零矛盾原則）
       const dedupedFallback = deduplicateAndShuffleOptions(
         fallbackScramble,
         typeof q.correctAnswerIndex === "number" ? q.correctAnswerIndex : 0,
         "ordering",
         idx + normalizedSentence.length
       );
+      const readingText = String(q.questionReading || "").trim();
       const translationText = String(q.questionTranslation || "").trim();
-      const rawExp = String(q.explanation || "").trim();
+      const starAnswerFallback = dedupedFallback.options[dedupedFallback.correctAnswerIndex] || "";
+      const cleanRawExp = cleanOrderingGrammarExplanation(String(q.explanation || ""));
+      const verifiedFullFallback = cleanSegmentText(String(rawQ.verifiedFullSentence || ""));
       const fallbackExplanationParts: string[] = [];
-      if (translationText && !rawExp.includes(translationText)) {
-        fallbackExplanationParts.push(`【中文翻譯】${translationText}`);
+      if (verifiedFullFallback) {
+        fallbackExplanationParts.push(`【完整句子】：${verifiedFullFallback}`);
       }
-      if (rawExp) {
-        fallbackExplanationParts.push(`【中文解析】${rawExp}`);
-      } else if (translationText) {
-        fallbackExplanationParts.push(`【中文解析】本句中文意為：「${translationText}」，請依修飾語置於被修飾語前及助詞接續順序作答。`);
+      if (readingText) {
+        fallbackExplanationParts.push(`【整句讀音】：${readingText}`);
       }
+      if (translationText) {
+        fallbackExplanationParts.push(`【中文翻譯】：${translationText}`);
+      }
+      fallbackExplanationParts.push(
+        `【★ 正確答案】：第 ${starSlotIdx + 1} 格（★）為「${dedupedFallback.correctAnswerIndex + 1}. ${starAnswerFallback}」`
+      );
+      fallbackExplanationParts.push(
+        `【文法解析】：${cleanRawExp || (translationText ? `本句意為「${translationText}」，請依修飾語置於被修飾語前及助詞接續順序判斷。` : "請依日語修飾與助詞接續規則排列完整句子。")}`
+      );
 
       return {
         ...q,
@@ -1252,11 +1403,13 @@ const normalizeQuizQuestions = (list: any[], articleTexts: string[] = []): QuizQ
         context: "",
         sentence: normalizedSentence,
         question: normalizedSentence,
+        questionReading: readingText,
+        questionTranslation: translationText,
         scrambleItems: dedupedFallback.options,
         options: dedupedFallback.options,
         correctAnswerIndex: dedupedFallback.correctAnswerIndex,
         answer: dedupedFallback.correctAnswerIndex,
-        explanation: fallbackExplanationParts.join("\n") || rawExp,
+        explanation: fallbackExplanationParts.join("\n"),
       };
     }
 
@@ -1283,6 +1436,14 @@ const normalizeQuizQuestions = (list: any[], articleTexts: string[] = []): QuizQ
       qType,
       idx + normalizedQuestion.length
     );
+
+    if (!isReading && normalizedQuestion.includes("___") && rawQ.verifiedFullSentence) {
+      normalizedQuestion = verifyAndRepairBlankQuestion(
+        normalizedQuestion,
+        finalOptions[finalIdx],
+        String(rawQ.verifiedFullSentence)
+      );
+    }
 
     return {
       ...q,
@@ -1326,19 +1487,22 @@ ${distributionNote}
 【各題型規格】
 1. 漢字讀音題 (type:"vocab")：context 留空 ""；instruction 為「下線部の漢字の読み方として最もよいものを、1・2・3・4 から一つ選びなさい。」；question 為完整日文句並以【漢字】標示目標字詞；options 必須為 4 個完全互異、絕對不重複的平假名讀音（利用長短音、清濁音、促音或音訓讀差異設計干擾項）。
 2. 單字填空題 (type:"vocab")：context 留空 ""；instruction 為「（　）に入る最もよいものを、1・2・3・4 から一つ選びなさい。」；question 含 ___ 挖空，選出最合文意且 4 個互異的單字。
-3. 文法助詞題 (type:"grammar")：context 留空 ""；instruction 為「文の文法として最もよいものを、1・2・3・4 から一つ選びなさい。」；question 含 ___ 挖空，測試助詞、接續詞或動詞變化，4 個選項不可重複且干擾項須有明確文法錯誤。
+3. 文法助詞題 (type:"grammar")：context 留空 ""；instruction 為「文の文法として最もよいものを、1・2・3・4 から一つ選びなさい。」；question 含 ___ 挖空，測試助詞、接續詞或動詞變化。
+   - 【無縫銜接與唯一解鐵則】：題幹挖空處（___）前後字詞必須與正確選項「嚴格逐字無縫銜接」，直接將正確選項代入 ___ 後，不得出現任何漏字或重複字詞！嚴禁出現如「勉強 ___ いる」搭配「を」（缺少「して」）這類病句；4 個選項中僅能有唯一 1 個文法與語意完全成立的正解。
 4. 句子排序題 (type:"ordering")：
    - context 留空 ""；instruction 為「★ に入る最もよいものを、1・2・3・4 から一つ選びなさい。」。
    - sentence 必須為「前置語境 ＋ 緊鄰的 ①＿＿ ②＿＿ ③★＿＿ ④＿＿ ＋ 完整句尾結語」的標準空白格式（例如：「お祝いの席で ①＿＿ ②＿＿ ③★＿＿ ④＿＿ 食べられます。」）。
-   - 【參考文章完整原句與禁止斷句鐵則】：若取材自上方「參考文章」，請務必依照原文章的完整句子呈現（從原句開頭到句號「。」），絕對不可擅自截斷後半句或提早加上「。」！若第 ④ 格詞段並非句子結尾述語（例如以「ことが」「ので」「ために」或助詞結尾），必須將原句後續的述語與結尾（如「大切です。」「続いています。」）完整保留在 ④＿＿ 後方，不可只寫到「④＿＿。」導致作答者誤以為句子已結束。
-   - 【防劇透鐵則】：絕對禁止將 orderedSegments 的詞段文字填入 ①、②、③★、④ 之間或 ④ 的後方（例如嚴禁寫成「①＿＿ 静かに ②＿＿ する ③★＿＿ ひつようが ④＿＿ ある。」）。
+   - 【禁止病句與動詞重複鐵則】：4 個詞段依正確順序串接後，與題幹前後文必須組成百分之百自然、無重複動詞、無漏字的標準日文完整句！嚴禁出現「買って買いました」「食べて食べます」「してしています」等重複相同動詞的病句，亦不可讓題幹結尾動詞與第 4 個詞段重複。
+   - 【參考文章完整原句與禁止斷句鐵則】：若取材自上方「參考文章」，請務必依照原文章的完整句子呈現（從原句開頭到句號「。」），絕對不可擅自截斷後半句或提早加上「。」！若第 ④ 格詞段並非句子結尾述語（例如以「ことが」「ので」「ために」或助詞結尾），必須將原句後續的述語與結尾（如「大切です。」「続いています。」）完整保留在 ④＿＿ 後方。
+   - 【防劇透鐵則】：絕對禁止將 orderedSegments 的詞段文字填入 ①、②、③★、④ 之間或 ④ 的後方。
    - 【唯一解嚴格規範】：4 個詞段在文法與語意上僅能有 1 種合法順序，嚴禁可互相對調的並列詞或無前文的對稱比較句。
-   - 【最重要】：請務必填寫「orderedSegments」，內容必須嚴格按照「①→②→③→④ 正確文法順序」填入 4 個互異且不重複的純詞段（不可加編號與句號），並填寫「starSlot」（1~4 整數，對應 ★ 所在格位）；questionTranslation 必須填寫完整還原後整句的流暢繁體中文翻譯；explanation 請用繁體中文詳細解釋各詞段的文法接續關係與整句語意（勿自己寫選項編號或「★對應...」，系統會自動精準計算順序與 ★ 處正解）。
+   - 【最重要】：請務必填寫「orderedSegments」，內容必須嚴格按照「①→②→③→④ 正確文法順序」填入 4 個互異且不重複的純詞段（不可加編號與句號），並填寫「starSlot」（1~4 整數，對應 ★ 所在格位）；verifiedFullSentence 填寫完整無空白日文句子；questionReading 填寫完整句子平假名；questionTranslation 填寫流暢繁體中文翻譯；explanation 請僅用繁體中文解釋「這 4 個日文詞段之間的文法接續邏輯」（絕對不要自己寫選項編號 1/2/3/4、不要寫第幾格、也不要寫「★對應...」，系統會統一生成完全無矛盾的順序與答案格式）。
 5. 短文理解題 (type:"reading")：instruction 為「文章を読んで、次の問いに最も適した答えを選びなさい。」；每題 context 必須各自撰寫一篇 80~120 字完全獨立、不同生活或職場主題的日文短文（嚴禁重複相同句型模板），question 針對該短文提問。
 
 【嚴格規定】
+- 每一題都必須填寫 verifiedFullSentence（將正解代入題幹後的完整日文句），並自我檢查文法與接續完全無誤後再輸出。
 - 每一題的 options 必須是 4 個內容完全不重複的純文字選項（絕對不可有兩個相同選項，禁止 A./1. 等前綴，結尾不可加句號），correctAnswerIndex 為 0~3 並確切指向正解。
-- 每題必附 questionReading（完整句子平假名）、questionTranslation（繁中翻譯）與精簡繁體中文 explanation（請直接引用正確日文詞彙解釋，勿寫「第1個選項」等編號）。
+- 每題必附 questionReading（完整句子平假名）、questionTranslation（繁中翻譯）與繁體中文 explanation（請直接引用正確日文詞彙解釋，勿寫「第1個選項」等編號）。
 - 嚴禁 Emoji 與程式碼字樣（禁止 \\n 字面值與反引號）。
 請直接回傳剛好 ${safeCount} 題的 JSON 陣列。`;
 

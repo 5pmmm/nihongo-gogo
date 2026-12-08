@@ -881,12 +881,6 @@ export const Quiz: React.FC<QuizProps> = ({ onExit }) => {
                     <div className="p-4 bg-[#F8F9FA] border border-[#E9ECEF] rounded-xl text-[17px] font-bold text-[#2B303A] font-jp leading-relaxed">
                       {renderQuestionSentence(fq.mainQuestion)}
                     </div>
-                    {fq.readingGuide && (
-                      <p className="text-xs text-[#868E96] font-jp">{fq.readingGuide}</p>
-                    )}
-                    {fq.translation && (
-                      <p className="text-xs sm:text-sm text-[#6C757D]">中文句意：{fq.translation}</p>
-                    )}
 
                     {fq.scrambleItems && fq.scrambleItems.length > 0 && (
                       <div className="space-y-1">
@@ -910,12 +904,6 @@ export const Quiz: React.FC<QuizProps> = ({ onExit }) => {
                     <h4 className="text-[17px] sm:text-[18px] font-bold text-[#2B303A] font-jp leading-relaxed">
                       {renderQuestionSentence(fq.mainQuestion)}
                     </h4>
-                    {fq.readingGuide && (
-                      <p className="text-xs text-[#868E96] font-jp">{fq.readingGuide}</p>
-                    )}
-                    {fq.translation && (
-                      <p className="text-xs sm:text-sm text-[#6C757D]">{fq.translation}</p>
-                    )}
                   </div>
                 )}
 
@@ -992,11 +980,25 @@ export const Quiz: React.FC<QuizProps> = ({ onExit }) => {
                   })}
                 </div>
 
-                {/* Explanation Box */}
-                <div className="p-4 bg-[#F8F9FA] border border-[#E9ECEF] rounded-xl space-y-1.5 text-xs sm:text-sm text-[#495057] leading-relaxed whitespace-pre-wrap">
+                {/* Explanation Box (整句讀音與中文句意僅在送出作答後顯示於解析區塊) */}
+                <div className="p-4 bg-[#F8F9FA] border border-[#E9ECEF] rounded-xl space-y-2 text-xs sm:text-sm text-[#495057] leading-relaxed whitespace-pre-wrap">
                   <div className="font-bold text-[#2B303A] flex items-center gap-1.5">
                     <span>解析說明：</span>
                   </div>
+                  {!isReviewOrdering && (fq.readingGuide || fq.translation) && (
+                    <div className="space-y-1 pb-2 border-b border-[#E9ECEF]">
+                      {fq.readingGuide && !q.explanation?.includes(fq.readingGuide) && (
+                        <p className="text-xs text-[#6C757D] font-jp">
+                          【整句讀音】：{fq.readingGuide}
+                        </p>
+                      )}
+                      {fq.translation && !q.explanation?.includes(fq.translation) && (
+                        <p className="text-xs sm:text-sm text-[#2B303A] font-medium">
+                          【中文翻譯】：{fq.translation}
+                        </p>
+                      )}
+                    </div>
+                  )}
                   <div>{stripCodeArtifacts(q.explanation)}</div>
                 </div>
               </div>
@@ -1074,15 +1076,6 @@ export const Quiz: React.FC<QuizProps> = ({ onExit }) => {
             </div>
           )}
         </div>
-
-        {formattedQ.readingGuide &&
-          formattedQ.subTypeLabel !== '漢字讀音題' &&
-          formattedQ.subTypeLabel !== '文字拼音題' &&
-          !formattedQ.isOrdering && (
-            <span className="text-[11px] text-[#868E96] font-jp hidden sm:inline">
-              {formattedQ.readingGuide}
-            </span>
-          )}
       </div>
 
       {/* 閱讀文章本文卡片（若為閱讀題且當前未進入左右雙欄時之全面兜底保障） */}
