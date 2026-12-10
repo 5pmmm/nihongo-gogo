@@ -1232,40 +1232,157 @@ const cleanOrderingGrammarExplanation = (rawExplanation: string): string => {
 const verifyAndRepairBlankQuestion = (
   questionText: string,
   correctOption: string,
-  verifiedSentenceRaw: string
+  verifiedSentenceRaw: string,
+  explanationRaw: string = "",
+  articleTexts: string[] = []
 ): string => {
-  const verified = cleanSegmentText(verifiedSentenceRaw).replace(/\s+/g, "");
-  if (!verified || !questionText.includes("___")) return questionText;
-
+  if (!questionText.includes("___")) return questionText;
   const parts = questionText.split(/___+/);
   if (parts.length !== 2) return questionText;
 
   const leftRaw = parts[0];
   const rightRaw = parts[1];
   const leftNorm = leftRaw.replace(/\s+/g, "");
-  const rightNorm = rightRaw.replace(/[。．.\s]+$/g, "").replace(/\s+/g, "");
+  const rightTrimmed = rightRaw.trimStart();
+  const rightNorm = rightTrimmed.replace(/[。．.\s]+$/g, "").replace(/\s+/g, "");
+  const rightWithPunctNorm = rightTrimmed.replace(/\s+/g, "");
   const optNorm = correctOption.replace(/\s+/g, "");
 
   if (!leftNorm || !rightNorm || !optNorm) return questionText;
 
-  if (verified.startsWith(leftNorm)) {
-    const restAfterLeft = verified.slice(leftNorm.length);
-    const rightPos = restAfterLeft.lastIndexOf(rightNorm);
-    if (rightPos >= 0) {
-      const middle = restAfterLeft.slice(0, rightPos);
-      // 若 verifiedFullSentence 顯示選項與右側題幹之間漏了字（例如「を」與「いる」之間漏了「して」），自動補回題幹右側
-      if (middle.length > optNorm.length && middle.startsWith(optNorm)) {
-        const missingSuffix = middle.slice(optNorm.length);
-        if (missingSuffix.length <= 6) {
-          return `${leftRaw.trimEnd()} ___ ${missingSuffix}${rightRaw.trimStart()}`;
+  const verified = cleanSegmentText(verifiedSentenceRaw).replace(/\s+/g, "");
+  const verifiedNoPunct = verified.replace(/[。．.？！?!]+$/g, "");
+
+  // 若直接代入正解即與 verifiedFullSentence 完全相符，表示無漏字與錯位
+  if (
+    verified &&
+    (`${leftNorm}${optNorm}${rightNorm}` === verifiedNoPunct ||
+      `${leftNorm}${optNorm}${rightWithPunctNorm}` === verified)
+  ) {
+    return questionText;
+  }
+
+  const tryRepairAgainstSentence = (fullSentenceRaw: string): string | null => {
+    const full = cleanSegmentText(fullSentenceRaw).replace(/\s+/g, "");
+    if (!full) return null;
+
+    if (full.startsWith(leftNorm)) {
+      const restAfterLeft = full.slice(leftNorm.length);
+      const rightPos = restAfterLeft.lastIndexOf(rightNorm);
+      if (rightPos >= 0) {
+        const middle = restAfterLeft.slice(0, rightPos);
+        if (middle === optNorm) return questionText;
+
+        // 情況 A1：題幹把 ___ 放在助詞前面，卻漏寫了前方名詞（例如：「このアンケートは ___ が記入するものですか。」配正解「が」）
+        if (rightNorm.startsWith(optNorm) && rightNorm.length > optNorm.length && middle.length <= 20) {
+          const rightWithoutOpt = rightTrimmed.slice(optNorm.length).trimStart();
+          return `${leftRaw.trimEnd()}${middle} ___ ${rightWithoutOpt}`;
+        }
+
+        // 情況 A2：題幹左側尾端重複包含了正解助詞（例如：「友達に ___ 会う」配正解「に」）
+        if (middle === "" && leftNorm.endsWith(optNorm) && leftNorm.length > optNorm.length) {
+          const leftTrimmed = leftRaw.trimEnd();
+          return `${leftTrimmed.slice(0, leftTrimmed.length - optNorm.length)} ___ ${rightTrimmed}`;
+        }
+
+        // 情況 A3：middle 包含正解以及漏寫的前綴或後綴（例如：「勉強 ___ いる」漏「して」，或「___ 記入する」漏「個人」）
+        if (middle.length > optNorm.length) {
+          if (middle.startsWith(optNorm)) {
+            const missingSuffix = middle.slice(optNorm.length);
+            if (missingSuffix.length <= 10) {
+              return `${leftRaw.trimEnd()} ___ ${missingSuffix}${rightTrimmed}`;
+            }
+          }
+          if (middle.endsWith(optNorm)) {
+            const missingPrefix = middle.slice(0, middle.length - optNorm.length);
+            if (missingPrefix.length <= 15) {
+              return `${leftRaw.trimEnd()}${missingPrefix} ___ ${rightTrimmed}`;
+            }
+          }
+          const innerIdx = middle.indexOf(optNorm);
+          if (innerIdx > 0 && innerIdx + optNorm.length < middle.length) {
+            const missingPrefix = middle.slice(0, innerIdx);
+            const missingSuffix = middle.slice(innerIdx + optNorm.length);
+            if (missingPrefix.length <= 15 && missingSuffix.length <= 10) {
+              return `${leftRaw.trimEnd()}${missingPrefix} ___ ${missingSuffix}${rightTrimmed}`;
+            }
+          }
         }
       }
-      if (middle.length > optNorm.length && middle.endsWith(optNorm)) {
-        const missingPrefix = middle.slice(0, middle.length - optNorm.length);
-        if (missingPrefix.length <= 6) {
-          return `${leftRaw.trimEnd()}${missingPrefix} ___ ${rightRaw.trimStart()}`;
+    }
+
+    // 情況 B：句首有漢字/假名差異時，從右側錨點往前對齊補回漏字
+    const rPos = full.lastIndexOf(rightNorm);
+    if (rPos > 0) {
+      const beforeRight = full.slice(0, rPos);
+      const anchorLen = Math.min(3, leftNorm.length);
+      const leftAnchor = leftNorm.slice(-anchorLen);
+
+      if (rightNorm.startsWith(optNorm) && rightNorm.length > optNorm.length) {
+        const anchorIdx = beforeRight.lastIndexOf(leftAnchor);
+        if (anchorIdx >= 0) {
+          const missingPrefix = beforeRight.slice(anchorIdx + anchorLen);
+          if (missingPrefix.length <= 20) {
+            const rightWithoutOpt = rightTrimmed.slice(optNorm.length).trimStart();
+            return `${leftRaw.trimEnd()}${missingPrefix} ___ ${rightWithoutOpt}`;
+          }
         }
       }
+
+      if (beforeRight.endsWith(optNorm)) {
+        const beforeOpt = beforeRight.slice(0, beforeRight.length - optNorm.length);
+        const anchorIdx = beforeOpt.lastIndexOf(leftAnchor);
+        if (anchorIdx >= 0) {
+          const missingPrefix = beforeOpt.slice(anchorIdx + anchorLen);
+          if (missingPrefix.length > 0 && missingPrefix.length <= 20) {
+            return `${leftRaw.trimEnd()}${missingPrefix} ___ ${rightTrimmed}`;
+          }
+        }
+      }
+    }
+
+    return null;
+  };
+
+  if (verified) {
+    const repaired = tryRepairAgainstSentence(verified);
+    if (repaired && repaired !== questionText) {
+      return repaired;
+    }
+  }
+
+  for (const article of articleTexts) {
+    if (!article) continue;
+    const sentences = article.split(/[。\n]/).map((s) => s.trim()).filter(Boolean);
+    for (const s of sentences) {
+      if (s.replace(/\s+/g, "").includes(rightNorm)) {
+        const repaired = tryRepairAgainstSentence(s);
+        if (repaired && repaired !== questionText) {
+          return repaired;
+        }
+      }
+    }
+  }
+
+  // 最後防線：若右側直接以與正確選項相同的格助詞開頭（避免出現「___ が」搭配「が」的雙助詞病句）
+  const SINGLE_PARTICLES = new Set(["が", "を", "に", "へ", "で", "と", "は", "も"]);
+  if (
+    SINGLE_PARTICLES.has(optNorm) &&
+    rightNorm.startsWith(optNorm) &&
+    rightNorm.length > optNorm.length &&
+    !verified.includes(`${optNorm}${optNorm}`)
+  ) {
+    const rightWithoutOpt = rightTrimmed.slice(optNorm.length).trimStart();
+    if (!/^[んっゃゅょぁぃぅぇぉ]/.test(rightWithoutOpt)) {
+      const quotedMatches = Array.from(explanationRaw.matchAll(/[「『]([^」』]{1,12})[」』]/g))
+        .map((m) => m[1].trim())
+        .filter((w) => w && w !== optNorm && !SINGLE_PARTICLES.has(w) && !leftNorm.includes(w) && !rightNorm.includes(w));
+
+      const inferredNoun = quotedMatches.find((w) => /^[\u4E00-\u9FFF\u30A0-\u30FF]{1,10}$/.test(w)) || "";
+      if (inferredNoun) {
+        return `${leftRaw.trimEnd()}${inferredNoun} ___ ${rightWithoutOpt}`;
+      }
+      return `${leftRaw.trimEnd()} ___ ${rightWithoutOpt}`;
     }
   }
 
@@ -1437,11 +1554,13 @@ const normalizeQuizQuestions = (list: any[], articleTexts: string[] = []): QuizQ
       idx + normalizedQuestion.length
     );
 
-    if (!isReading && normalizedQuestion.includes("___") && rawQ.verifiedFullSentence) {
+    if (!isReading && normalizedQuestion.includes("___")) {
       normalizedQuestion = verifyAndRepairBlankQuestion(
         normalizedQuestion,
         finalOptions[finalIdx],
-        String(rawQ.verifiedFullSentence)
+        String(rawQ.verifiedFullSentence || ""),
+        String(q.explanation || ""),
+        articleTexts
       );
     }
 
@@ -1486,9 +1605,10 @@ ${distributionNote}
 
 【各題型規格】
 1. 漢字讀音題 (type:"vocab")：context 留空 ""；instruction 為「下線部の漢字の読み方として最もよいものを、1・2・3・4 から一つ選びなさい。」；question 為完整日文句並以【漢字】標示目標字詞；options 必須為 4 個完全互異、絕對不重複的平假名讀音（利用長短音、清濁音、促音或音訓讀差異設計干擾項）。
-2. 單字填空題 (type:"vocab")：context 留空 ""；instruction 為「（　）に入る最もよいものを、1・2・3・4 から一つ選びなさい。」；question 含 ___ 挖空，選出最合文意且 4 個互異的單字。
+2. 單字填空題 (type:"vocab")：context 留空 ""；instruction 為「（　）に入る最もよいものを、1・2・3・4 から一つ選びなさい。」；question 含 ___ 挖空，選出最合文意且 4 個互異的單字。挖空處僅能替換該目標單字，不可漏掉前後相鄰的助詞或名詞。
 3. 文法助詞題 (type:"grammar")：context 留空 ""；instruction 為「文の文法として最もよいものを、1・2・3・4 から一つ選びなさい。」；question 含 ___ 挖空，測試助詞、接續詞或動詞變化。
-   - 【無縫銜接與唯一解鐵則】：題幹挖空處（___）前後字詞必須與正確選項「嚴格逐字無縫銜接」，直接將正確選項代入 ___ 後，不得出現任何漏字或重複字詞！嚴禁出現如「勉強 ___ いる」搭配「を」（缺少「して」）這類病句；4 個選項中僅能有唯一 1 個文法與語意完全成立的正解。
+   - 【挖空位置與禁止漏字鐵則】：必須先構思完整日文句 verifiedFullSentence（例如「このアンケートは個人が記入するものですか。」），再將欲測驗的那「1 個目標助詞／接續詞」替換成 ___（例如考「が」時必須寫成「このアンケートは個人 ___ 記入するものですか。」）。嚴禁漏掉目標助詞前方的名詞（如漏掉「個人」寫成「このアンケートは ___ が記入するものですか。」）或漏掉「して」（如「勉強 ___ いる」配「を」），更嚴禁造成「___ が」配「が」這類助詞緊接助詞的錯誤！
+   - 【無縫銜接與唯一解鐵則】：將 options[correctAnswerIndex] 直接代入 question 的 ___ 後，必須一字不差等於 verifiedFullSentence，且 4 個選項中僅能有唯一 1 個文法與語意完全成立的正解。
 4. 句子排序題 (type:"ordering")：
    - context 留空 ""；instruction 為「★ に入る最もよいものを、1・2・3・4 から一つ選びなさい。」。
    - sentence 必須為「前置語境 ＋ 緊鄰的 ①＿＿ ②＿＿ ③★＿＿ ④＿＿ ＋ 完整句尾結語」的標準空白格式（例如：「お祝いの席で ①＿＿ ②＿＿ ③★＿＿ ④＿＿ 食べられます。」）。
