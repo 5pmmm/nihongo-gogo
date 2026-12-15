@@ -870,7 +870,9 @@ export const Quiz: React.FC<QuizProps> = ({ onExit }) => {
                       </button>
                     </div>
                     <p className="text-sm font-jp text-[#2B303A] leading-relaxed whitespace-pre-wrap select-text">
-                      {stripCodeArtifacts(q.context)}
+                      {/下線|傍線|空欄/.test(`${fq.mainQuestion}${fq.instruction}`) || /___+|＿+/.test(q.context)
+                        ? renderQuestionSentence(stripCodeArtifacts(q.context))
+                        : stripCodeArtifacts(q.context)}
                     </p>
                   </div>
                 )}
@@ -1094,7 +1096,9 @@ export const Quiz: React.FC<QuizProps> = ({ onExit }) => {
             </button>
           </div>
           <div className="text-sm font-jp text-[#2B303A] leading-relaxed whitespace-pre-wrap select-text">
-            {stripCodeArtifacts(readingPassage)}
+            {/下線|傍線|空欄/.test(`${formattedQ.mainQuestion}${formattedQ.instruction}`) || /___+|＿+/.test(readingPassage)
+              ? renderQuestionSentence(stripCodeArtifacts(readingPassage))
+              : stripCodeArtifacts(readingPassage)}
           </div>
         </div>
       )}
@@ -1319,7 +1323,9 @@ export const Quiz: React.FC<QuizProps> = ({ onExit }) => {
 
             {/* 日文文章全文 */}
             <div className="text-[16px] sm:text-[17px] font-jp text-[#2B303A] leading-[2.1] whitespace-pre-wrap select-text selection:bg-[#4F6375]/20">
-              {stripCodeArtifacts(readingPassage)}
+              {/下線|傍線|空欄/.test(`${formattedQ.mainQuestion}${formattedQ.instruction}`) || /___+|＿+/.test(readingPassage)
+                ? renderQuestionSentence(stripCodeArtifacts(readingPassage))
+                : stripCodeArtifacts(readingPassage)}
             </div>
           </div>
 

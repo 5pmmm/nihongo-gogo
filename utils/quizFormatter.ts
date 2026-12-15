@@ -38,7 +38,15 @@ export const stripCodeArtifacts = (text: string): string => {
   cleaned = cleaned.replace(/`([^`]+)`/g, '$1');
   cleaned = cleaned.replace(/`/g, '');
 
-  // 3. 移除 HTML / XML / SSML 標籤
+  // 3. 先將底線／高亮 HTML 標籤轉換為 【...】 或 ___，再移除其餘 HTML / XML / SSML 標籤
+  cleaned = cleaned.replace(
+    /<(?:u|ins|mark)(?:\s+[^>]*)?>([\s\S]*?)<\/(?:u|ins|mark)>/gi,
+    (_, inner: string) => (/^[\s\u3000_＿]+$/.test(inner) ? '___' : `【${inner.trim()}】`)
+  );
+  cleaned = cleaned.replace(
+    /<span[^>]*underline[^>]*>([\s\S]*?)<\/span>/gi,
+    (_, inner: string) => (/^[\s\u3000_＿]+$/.test(inner) ? '___' : `【${inner.trim()}】`)
+  );
   cleaned = cleaned.replace(/<\/?[a-zA-Z][^>]*>/g, '');
 
   // 4. 移除程式碼關鍵字或 JSON 欄位殘留
@@ -83,6 +91,7 @@ const isPureInstructionPhrase = (text: string): boolean => {
 export const formatQuestionDisplay = (rawQ: {
   question?: string;
   sentence?: string;
+  targetWord?: string;
   instruction?: string;
   scrambleItems?: string[];
   type?: string;
@@ -92,6 +101,8 @@ export const formatQuestionDisplay = (rawQ: {
   context?: string;
   explanation?: string;
   options?: string[];
+  correctAnswerIndex?: number;
+  answer?: number;
 }): FormattedQuestionDisplay => {
   const isOrdering =
     rawQ?.type === 'ordering' ||
@@ -374,11 +385,114 @@ export const formatQuestionDisplay = (rawQ: {
     mainQuestion = candidateQuestion.replace(/\n+/g, ' ').trim();
   }
 
+  // 轉換 Markdown 強調與空白符號為標準底線標記，避免底線消失
+  if (!mainQuestion.includes('【')) {
+    mainQuestion = mainQuestion
+      .replace(/\*\*([^*\n]{1,30})\*\*/g, '【$1】')
+      .replace(/__([^_\s\u3000][^_\n]{0,29})__/g, '【$1】');
+  }
+  mainQuestion = mainQuestion
+    .replace(/[（(][\s\u3000_＿]*[)）]/g, ' ___ ')
+    .replace(/【[\s\u3000_＿]+】/g, ' ___ ')
+    .replace(/\[[\s\u3000_＿]+\]/g, ' ___ ')
+    .replace(/(^|[\s\u3000、。「」])_(?=$|[\s\u3000、。「」])/g, '$1 ___ ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  // 執行時期防線：若為劃線／漢字讀音題卻仍缺少 【...】 或 ___，嘗試自動還原目標底線
+  const expectsUnderline =
+    subTypeLabel === '漢字讀音題' ||
+    subTypeLabel === '文字拼音題' ||
+    extractedInstruction.includes('下線') ||
+    extractedInstruction.includes('傍線') ||
+    extractedInstruction.includes('読み方');
+
+  if (
+    expectsUnderline &&
+    sub !== 'reading' &&
+    sub !== 'listening' &&
+    !/【[^】]+】/.test(mainQuestion) &&
+    !/__+|＿+/.test(mainQuestion)
+  ) {
+    const cleanTarget = stripCodeArtifacts(rawQ.targetWord || '')
+      .replace(/[【】「」『』]/g, '')
+      .trim();
+    const ansIdx =
+      typeof rawQ.correctAnswerIndex === 'number'
+        ? rawQ.correctAnswerIndex
+        : typeof rawQ.answer === 'number'
+        ? rawQ.answer
+        : -1;
+    const correctOpt =
+      ansIdx >= 0 && Array.isArray(rawQ.options) && rawQ.options[ansIdx]
+        ? stripCodeArtifacts(rawQ.options[ansIdx]).trim()
+        : '';
+
+    let recovered = '';
+    if (cleanTarget && cleanTarget.length < mainQuestion.length && mainQuestion.includes(cleanTarget)) {
+      recovered = cleanTarget;
+    }
+
+    // 從解析中尋找被引號標記且出現在題幹中的日文詞彙
+    if (!recovered && rawExplanation) {
+      const quoted = Array.from(rawExplanation.matchAll(/[「『【]([^」』】]{1,16})[」』】]/g))
+        .map(m => m[1].trim())
+        .filter(
+          w =>
+            w.length > 0 &&
+            w.length < mainQuestion.length * 0.7 &&
+            w !== correctOpt &&
+            /[\u4E00-\u9FFF々]/.test(w) &&
+            mainQuestion.includes(w)
+        );
+      if (quoted.length > 0) {
+        quoted.sort((a, b) => {
+          const aTail = a.match(/[\u3040-\u309F]+$/)?.[0] || '';
+          const bTail = b.match(/[\u3040-\u309F]+$/)?.[0] || '';
+          const aScore = (aTail && correctOpt.endsWith(aTail) ? 10 : 0) + a.length * 0.1;
+          const bScore = (bTail && correctOpt.endsWith(bTail) ? 10 : 0) + b.length * 0.1;
+          return bScore - aScore;
+        });
+        recovered = quoted[0];
+      }
+    }
+
+    // 漢字＋送假名比對（如「穏やかな」與正確讀音「おだやかな」）
+    if (!recovered && correctOpt && /^[\u3040-\u309Fー]+$/.test(correctOpt)) {
+      const tokens = Array.from(
+        mainQuestion.matchAll(/[\u4E00-\u9FFF々ヶ]+(?:[\u3040-\u309F]+[\u4E00-\u9FFF々ヶ]+)*[\u3040-\u309F]{1,5}/g)
+      ).map(m => m[0]);
+      let bestToken = '';
+      let bestSuffixLen = 0;
+      for (const tok of tokens) {
+        const tail = tok.match(/[\u3040-\u309F]+$/)?.[0] || '';
+        if (tail && correctOpt.endsWith(tail) && correctOpt.length > tail.length) {
+          if (tail.length > bestSuffixLen) {
+            bestSuffixLen = tail.length;
+            bestToken = tok;
+          }
+        }
+      }
+      if (bestToken && bestSuffixLen >= 2) {
+        recovered = bestToken;
+      }
+    }
+
+    if (recovered) {
+      const pos = mainQuestion.indexOf(recovered);
+      if (pos >= 0) {
+        mainQuestion =
+          mainQuestion.slice(0, pos) +
+          `【${recovered}】` +
+          mainQuestion.slice(pos + recovered.length);
+      }
+    }
+  }
+
   const hasUnderline =
-    mainQuestion.includes('【') ||
-    mainQuestion.includes('___') ||
-    mainQuestion.includes('＿＿') ||
-    mainQuestion.includes('<u>');
+    /【[^】]+】/.test(mainQuestion) ||
+    /__+/.test(mainQuestion) ||
+    /＿+/.test(mainQuestion);
 
   // 淨化 readingGuide，剔除開頭殘留的題意指示假名讀音（如「つぎのぶんのくうらんに...」）
   let cleanReadingGuide = readingGuide;
@@ -410,12 +524,23 @@ export const formatQuestionDisplay = (rawQ: {
 export function renderQuestionSentence(text: string): React.ReactNode {
   if (!text) return null;
 
-  // 拆分 【...】 或 ___ / ＿
-  const parts = text.split(/(【[^】]+】|___+|＿+)/g);
+  // 拆分 【...】 或 __+ / ＿+
+  const parts = text.split(/(【[^】]+】|__+|＿+)/g);
 
   return parts.map((part, index) => {
     if (part.startsWith('【') && part.endsWith('】')) {
       const inner = part.slice(1, -1);
+      if (/^[\s\u3000_＿]*$/.test(inner)) {
+        return React.createElement(
+          'span',
+          {
+            key: index,
+            className:
+              'inline-block border-b-2 border-[#2B303A] min-w-[2.5rem] text-center font-bold px-1.5 mx-0.5 text-[#4F6375]',
+          },
+          '＿＿'
+        );
+      }
       return React.createElement(
         'span',
         {
@@ -426,7 +551,7 @@ export function renderQuestionSentence(text: string): React.ReactNode {
         inner
       );
     }
-    if (/^(___+|＿+)$/.test(part)) {
+    if (/^(__+|＿+)$/.test(part)) {
       return React.createElement(
         'span',
         {

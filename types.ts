@@ -121,6 +121,7 @@ export interface QuizQuestion {
   context?: string; // For reading passages or additional context
   question: string; // The question text
   sentence?: string; // For ordering / sentence-based questions
+  targetWord?: string; // Target underlined word for kanji reading or underline questions
   scrambleItems?: string[]; // For ordering questions: 4 items to reorder
   instruction?: string; // Question instruction
   transcript?: string; // For listening: clean dialogue text without any HTML/SSML tags

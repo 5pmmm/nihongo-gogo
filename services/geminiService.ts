@@ -435,7 +435,11 @@ const quizSchema = {
       type: { type: Type.STRING, enum: ["vocab", "grammar", "ordering", "reading"] },
       context: { type: Type.STRING, description: "僅 reading 題型填寫 80~120 字獨立日文短文，其餘題型留空字串" },
       instruction: { type: Type.STRING, description: "JLPT 作答指示語" },
-      question: { type: Type.STRING, description: "題幹句子（漢字讀音用【漢字】、填空用 ___、重組用 ①＿＿ ②＿＿ ③★＿＿ ④＿＿）" },
+      question: { type: Type.STRING, description: "題幹句子（漢字讀音用【漢字】標記底線、填空用 ___、重組用 ①＿＿ ②＿＿ ③★＿＿ ④＿＿）" },
+      targetWord: {
+        type: Type.STRING,
+        description: "僅劃線題（漢字讀音題或下線部語意題）必填：題幹中要畫底線的目標日文詞彙（如「穏やかな」或「性能」），須與題幹內文字完全一致",
+      },
       sentence: {
         type: Type.STRING,
         description: "重組題專用：含前置語境 + 緊鄰的「①＿＿ ②＿＿ ③★＿＿ ④＿＿」+ 完整句尾結語（不可與 orderedSegments 重複動詞或字詞，參考文章時須保留原文章完整句首與句尾，絕不可擅自斷句加上句號，亦不可將選項詞段寫在 ①②③④ 之間或洩漏於 ④ 後方）",
@@ -1389,6 +1393,303 @@ const verifyAndRepairBlankQuestion = (
   return questionText;
 };
 
+const convertUnderlineMarkupToBrackets = (text: string): string => {
+  if (!text) return "";
+  let cleaned = text;
+  cleaned = cleaned.replace(
+    /<(?:u|ins|mark)(?:\s+[^>]*)?>([\s\S]*?)<\/(?:u|ins|mark)>/gi,
+    (_, inner: string) => (/^[\s\u3000_＿]+$/.test(inner) ? "___" : `【${inner.trim()}】`)
+  );
+  cleaned = cleaned.replace(
+    /<span[^>]*underline[^>]*>([\s\S]*?)<\/span>/gi,
+    (_, inner: string) => (/^[\s\u3000_＿]+$/.test(inner) ? "___" : `【${inner.trim()}】`)
+  );
+  cleaned = cleaned.replace(/<\/?[a-zA-Z][^>]*>/g, "");
+  if (!cleaned.includes("【")) {
+    cleaned = cleaned
+      .replace(/\*\*([^*\n]{1,30})\*\*/g, "【$1】")
+      .replace(/__([^_\s\u3000][^_\n]{0,29})__/g, "【$1】");
+  }
+  return cleaned.trim();
+};
+
+const normalizeBlankMarkers = (text: string): string => {
+  if (!text) return "";
+  return text
+    .replace(/[（(][\s\u3000_＿]*[)）]/g, " ___ ")
+    .replace(/【[\s\u3000_＿]+】/g, " ___ ")
+    .replace(/\[[\s\u3000_＿]+\]/g, " ___ ")
+    .replace(/＿+/g, " ___ ")
+    .replace(/_{2,}/g, " ___ ")
+    .replace(/(^|[\s\u3000、。「」])_(?=$|[\s\u3000、。「」])/g, "$1 ___ ")
+    .replace(/\s{2,}/g, " ")
+    .replace(/\s+([。．.？！?!、,，])/g, "$1")
+    .trim();
+};
+
+const alignTokenWithReading = (
+  questionStr: string,
+  start: number,
+  end: number,
+  correctOpt: string,
+  isReadingOpt: boolean
+): { start: number; end: number } => {
+  if (!isReadingOpt || !/^[\u3040-\u309Fー]+$/.test(correctOpt)) {
+    return { start, end };
+  }
+
+  const token = questionStr.slice(start, end);
+  const trailingMatch = token.match(/([\u3040-\u309F]+)$/);
+  const tail = trailingMatch ? trailingMatch[1] : "";
+
+  if (tail && !correctOpt.endsWith(tail)) {
+    for (let trimLen = 1; trimLen <= tail.length; trimLen++) {
+      const shorterTail = tail.slice(0, tail.length - trimLen);
+      if (!shorterTail || correctOpt.endsWith(shorterTail)) {
+        return { start, end: end - trimLen };
+      }
+    }
+  }
+
+  const afterKana = questionStr.slice(end, end + 5).match(/^[\u3040-\u309F]+/)?.[0] || "";
+  if (afterKana) {
+    for (let extLen = afterKana.length; extLen >= 1; extLen--) {
+      const ext = afterKana.slice(0, extLen);
+      const candidateTail = `${tail}${ext}`;
+      if (
+        correctOpt.endsWith(candidateTail) &&
+        correctOpt.length > candidateTail.length &&
+        (!tail || !correctOpt.endsWith(tail) || candidateTail.length > tail.length)
+      ) {
+        return { start, end: end + extLen };
+      }
+    }
+  }
+
+  return { start, end };
+};
+
+const recoverKanjiOrUnderlineTarget = (
+  questionText: string,
+  correctOption: string,
+  targetWordRaw: string,
+  explanationRaw: string,
+  questionReadingRaw: string,
+  isKanjiReadingQuestion: boolean,
+  isExplicitUnderlineQuestion: boolean
+): string => {
+  if (!questionText || /【[^】]+】/.test(questionText) || /_{2,}|＿+/.test(questionText)) {
+    return questionText;
+  }
+
+  const opt = correctOption.trim();
+  const isReadingOpt = isKanjiReadingQuestion && /^[\u3040-\u309F\u30A0-\u30FFー]+$/.test(opt);
+  const wrapAt = (start: number, end: number): string => {
+    const aligned = alignTokenWithReading(questionText, start, end, opt, isReadingOpt);
+    if (aligned.start < 0 || aligned.end <= aligned.start || aligned.end > questionText.length) {
+      return questionText;
+    }
+    return (
+      questionText.slice(0, aligned.start) +
+      `【${questionText.slice(aligned.start, aligned.end)}】` +
+      questionText.slice(aligned.end)
+    );
+  };
+
+  // 1. 優先使用 schema 的 targetWord
+  const cleanTarget = convertUnderlineMarkupToBrackets(targetWordRaw)
+    .replace(/[【】「」『』]/g, "")
+    .trim();
+  if (cleanTarget && cleanTarget.length < questionText.length) {
+    const idx = questionText.indexOf(cleanTarget);
+    if (idx >= 0) {
+      return wrapAt(idx, idx + cleanTarget.length);
+    }
+  }
+
+  // 2. 從解析的引號詞彙中尋找題幹對應目標詞
+  const exp = String(explanationRaw || "");
+  if (exp) {
+    const quotedCandidates = Array.from(exp.matchAll(/[「『【]([^」』】]{1,16})[」』】]/g))
+      .map((m) => ({
+        word: m[1].trim(),
+        offset: m.index ?? 0,
+      }))
+      .filter(
+        (c) =>
+          c.word.length > 0 &&
+          c.word.length < questionText.length * 0.7 &&
+          c.word !== opt &&
+          (!isKanjiReadingQuestion || /[\u4E00-\u9FFF々]/.test(c.word)) &&
+          questionText.includes(c.word)
+      );
+
+    if (quotedCandidates.length > 0) {
+      const scored = quotedCandidates.map((c) => {
+        let score = 0;
+        const nearby = exp.slice(Math.max(0, c.offset - 8), c.offset + c.word.length + 18);
+        if (opt && nearby.includes(opt)) score += 20;
+        if (/(?:読み|讀音|念作|唸作|音為|意為|用法|意思)/.test(nearby)) score += 8;
+        const tail = c.word.match(/[\u3040-\u309F]+$/)?.[0] || "";
+        if (tail && opt.endsWith(tail) && opt.length > tail.length) score += 10;
+        if (/[\u4E00-\u9FFF々]/.test(c.word)) score += 5;
+        score += Math.min(c.word.length, 6) * 0.5;
+        return { ...c, score };
+      });
+      scored.sort((a, b) => b.score - a.score);
+      const best = scored[0];
+      const idx = questionText.indexOf(best.word);
+      if (idx >= 0) {
+        return wrapAt(idx, idx + best.word.length);
+      }
+    }
+  }
+
+  // 3. 漢字讀音題：依據送假名結尾比對（如「穏やかな」對「おだやかな」）
+  if (isReadingOpt) {
+    const okuriMatches = Array.from(
+      questionText.matchAll(/[\u4E00-\u9FFF々ヶ]+(?:[\u3040-\u309F]+[\u4E00-\u9FFF々ヶ]+)*[\u3040-\u309F]{1,5}/g)
+    );
+    let bestMatch: { start: number; end: number; score: number } | null = null;
+    for (const m of okuriMatches) {
+      const tok = m[0];
+      const start = m.index ?? -1;
+      if (start < 0) continue;
+      const tail = tok.match(/[\u3040-\u309F]+$/)?.[0] || "";
+      if (tail && opt.endsWith(tail) && opt.length > tail.length) {
+        const score = tail.length * 10 + (exp.includes(tok) ? 5 : 0);
+        if (!bestMatch || score > bestMatch.score) {
+          bestMatch = { start, end: start + tok.length, score };
+        }
+      }
+    }
+    if (bestMatch && bestMatch.score >= 20) {
+      return wrapAt(bestMatch.start, bestMatch.end);
+    }
+
+    // 4. 透過 questionReading 前後假名／標點邊界與相對位置對齊純漢字複合詞（如「性能」對「せいのう」）
+    const reading = String(questionReadingRaw || "").trim();
+    if (reading && opt.length >= 2) {
+      const optPos = reading.indexOf(opt);
+      if (optPos >= 0) {
+        const prevR = optPos > 0 ? reading[optPos - 1] : "^";
+        const nextR = optPos + opt.length < reading.length ? reading[optPos + opt.length] : "$";
+        const rRatio = optPos / Math.max(1, reading.length);
+
+        const kanjiTokens = Array.from(
+          questionText.matchAll(/[\u4E00-\u9FFF々ヶ]+(?:[\u3040-\u309F]{0,2}[\u4E00-\u9FFF々ヶ]+)*/g)
+        );
+        let bestAligned: { start: number; end: number; score: number } | null = null;
+        for (const m of kanjiTokens) {
+          const tok = m[0];
+          const start = m.index ?? -1;
+          if (start < 0) continue;
+          const end = start + tok.length;
+          const prevQ = start > 0 ? questionText[start - 1] : "^";
+          const nextQ = end < questionText.length ? questionText[end] : "$";
+
+          let score = 0;
+          if (prevQ === prevR) score += 10;
+          if (nextQ === nextR) score += 10;
+          const qRatio = start / Math.max(1, questionText.length);
+          score += Math.max(0, 4 - Math.abs(qRatio - rRatio) * 10);
+          if (exp.includes(tok)) score += 6;
+          if (tok.length >= 2) score += 2;
+
+          if (!bestAligned || score > bestAligned.score) {
+            bestAligned = { start, end, score };
+          }
+        }
+        if (bestAligned && bestAligned.score >= 10) {
+          return wrapAt(bestAligned.start, bestAligned.end);
+        }
+      }
+    }
+
+    // 5. 解析內未加引號但直接提到題幹中的漢字詞彙
+    if (exp) {
+      const bareTokens = Array.from(
+        questionText.matchAll(/[\u4E00-\u9FFF々ヶ]+[\u3040-\u309F]{0,4}/g)
+      ).sort((a, b) => b[0].length - a[0].length);
+      for (const m of bareTokens) {
+        const tok = m[0];
+        const start = m.index ?? -1;
+        if (start >= 0 && exp.includes(tok)) {
+          return wrapAt(start, start + tok.length);
+        }
+      }
+    }
+  }
+
+  // 6. 明確標示下線部／漢字讀音卻仍未命中時，最後檢查題幹唯一實詞漢字（優先 2 字以上）
+  if (isKanjiReadingQuestion || isExplicitUnderlineQuestion) {
+    const bareKanji = Array.from(
+      questionText.matchAll(/[\u4E00-\u9FFF々ヶ]{2,8}/g)
+    );
+    if (bareKanji.length === 1 && bareKanji[0].index !== undefined) {
+      const idx = bareKanji[0].index;
+      return wrapAt(idx, idx + bareKanji[0][0].length);
+    }
+  }
+
+  return questionText;
+};
+
+const ensureBlankPresent = (
+  questionText: string,
+  correctOption: string,
+  verifiedSentenceRaw: string,
+  instruction: string
+): string => {
+  if (!questionText || questionText.includes("___") || /【[^】]+】/.test(questionText)) {
+    return questionText;
+  }
+  const expectsBlank =
+    instruction.includes("（　）") ||
+    instruction.includes("()") ||
+    instruction.includes("空欄") ||
+    instruction.includes("入る") ||
+    instruction.includes("文の文法");
+  if (!expectsBlank) return questionText;
+
+  const opt = correctOption.trim();
+  if (!opt) return questionText;
+
+  const firstIdx = questionText.indexOf(opt);
+  const lastIdx = questionText.lastIndexOf(opt);
+  const verifiedNorm = cleanSegmentText(verifiedSentenceRaw).replace(/\s+/g, "");
+  const qNorm = questionText.replace(/\s+/g, "");
+
+  if (
+    firstIdx >= 0 &&
+    firstIdx === lastIdx &&
+    (opt.length >= 2 || (verifiedNorm && qNorm === verifiedNorm))
+  ) {
+    return `${questionText.slice(0, firstIdx).trimEnd()} ___ ${questionText.slice(firstIdx + opt.length).trimStart()}`.trim();
+  }
+
+  return questionText;
+};
+
+const ensureReadingContextUnderline = (contextText: string, questionText: string): string => {
+  if (!contextText || /【[^】]+】/.test(contextText) || /_{2,}|＿+/.test(contextText)) {
+    return contextText;
+  }
+  const quoteMatch = questionText.match(/(?:下線部|傍線部)[^「『\n]{0,8}[「『]([^」』]{1,40})[」』]/);
+  if (quoteMatch && quoteMatch[1]) {
+    const target = quoteMatch[1].trim();
+    const pos = contextText.indexOf(target);
+    if (pos >= 0) {
+      return (
+        contextText.slice(0, pos) +
+        `【${target}】` +
+        contextText.slice(pos + target.length)
+      );
+    }
+  }
+  return contextText;
+};
+
 const normalizeQuizQuestions = (list: any[], articleTexts: string[] = []): QuizQuestion[] => {
   return list.map((rawQ, idx) => {
     const q = { ...rawQ };
@@ -1539,11 +1840,12 @@ const normalizeQuizQuestions = (list: any[], articleTexts: string[] = []): QuizQ
         ? q.answer
         : 0;
 
-    // 標準化填空符號並確保非閱讀題不洩漏 context
-    let normalizedQuestion = String(q.question || "").trim();
+    // 保留 <u>/<ins>/<mark>/** 標記為 【...】 並標準化填空底線符號，確保非閱讀題不洩漏 context
     const isReading = q.type === "reading" || q.subType === "reading";
-    if (!isReading && !normalizedQuestion.includes("【")) {
-      normalizedQuestion = normalizedQuestion.replace(/[（(]\s*[)）]/g, "___");
+    let normalizedQuestion = convertUnderlineMarkupToBrackets(String(q.question || "").trim());
+    const instructionStr = String(q.instruction || "");
+    if (!isReading || instructionStr.includes("（　）") || instructionStr.includes("空欄")) {
+      normalizedQuestion = normalizeBlankMarkers(normalizedQuestion);
     }
 
     const qType = isReading ? "reading" : q.type === "grammar" ? "grammar" : "vocab";
@@ -1554,21 +1856,74 @@ const normalizeQuizQuestions = (list: any[], articleTexts: string[] = []): QuizQ
       idx + normalizedQuestion.length
     );
 
-    if (!isReading && normalizedQuestion.includes("___")) {
-      normalizedQuestion = verifyAndRepairBlankQuestion(
-        normalizedQuestion,
-        finalOptions[finalIdx],
-        String(rawQ.verifiedFullSentence || ""),
-        String(q.explanation || ""),
-        articleTexts
-      );
+    const correctOpt = finalOptions[finalIdx] || "";
+    const verifiedSentenceStr = String(rawQ.verifiedFullSentence || "");
+
+    if (!isReading) {
+      if (normalizedQuestion.includes("___")) {
+        normalizedQuestion = verifyAndRepairBlankQuestion(
+          normalizedQuestion,
+          correctOpt,
+          verifiedSentenceStr,
+          String(q.explanation || ""),
+          articleTexts
+        );
+      }
+
+      const isKanjiReadingQuestion =
+        instructionStr.includes("読み方") ||
+        instructionStr.includes("読み") ||
+        instructionStr.includes("拼音") ||
+        (!normalizedQuestion.includes("___") &&
+          qType === "vocab" &&
+          finalOptions.length === 4 &&
+          finalOptions.every((opt) => /^[\u3040-\u309F\u30A0-\u30FFー・\s]+$/.test(opt)) &&
+          /[\u4E00-\u9FFF々]/.test(normalizedQuestion));
+
+      const isExplicitUnderlineQuestion =
+        instructionStr.includes("下線") || instructionStr.includes("傍線");
+
+      if (
+        (isKanjiReadingQuestion || isExplicitUnderlineQuestion) &&
+        !/【[^】]+】/.test(normalizedQuestion) &&
+        !normalizedQuestion.includes("___")
+      ) {
+        normalizedQuestion = recoverKanjiOrUnderlineTarget(
+          normalizedQuestion,
+          correctOpt,
+          String(q.targetWord || ""),
+          String(q.explanation || ""),
+          String(q.questionReading || ""),
+          isKanjiReadingQuestion,
+          isExplicitUnderlineQuestion
+        );
+      } else if (
+        !isKanjiReadingQuestion &&
+        !isExplicitUnderlineQuestion &&
+        !normalizedQuestion.includes("___") &&
+        !/【[^】]+】/.test(normalizedQuestion)
+      ) {
+        normalizedQuestion = ensureBlankPresent(
+          normalizedQuestion,
+          correctOpt,
+          verifiedSentenceStr,
+          instructionStr
+        );
+      }
+    }
+
+    let normalizedContext = isReading
+      ? normalizeBlankMarkers(convertUnderlineMarkupToBrackets(String(q.context || "").trim()))
+      : "";
+    if (isReading && normalizedContext) {
+      normalizedContext = ensureReadingContextUnderline(normalizedContext, normalizedQuestion);
     }
 
     return {
       ...q,
       id: q.id || `q_${Date.now()}_${idx}`,
       type: qType,
-      context: isReading ? String(q.context || "").trim() : "",
+      context: normalizedContext,
       question: normalizedQuestion,
       options: finalOptions,
       correctAnswerIndex: finalIdx,
@@ -1604,9 +1959,9 @@ ${focusNote}
 ${distributionNote}
 
 【各題型規格】
-1. 漢字讀音題 (type:"vocab")：context 留空 ""；instruction 為「下線部の漢字の読み方として最もよいものを、1・2・3・4 から一つ選びなさい。」；question 為完整日文句並以【漢字】標示目標字詞；options 必須為 4 個完全互異、絕對不重複的平假名讀音（利用長短音、清濁音、促音或音訓讀差異設計干擾項）。
-2. 單字填空題 (type:"vocab")：context 留空 ""；instruction 為「（　）に入る最もよいものを、1・2・3・4 から一つ選びなさい。」；question 含 ___ 挖空，選出最合文意且 4 個互異的單字。挖空處僅能替換該目標單字，不可漏掉前後相鄰的助詞或名詞。
-3. 文法助詞題 (type:"grammar")：context 留空 ""；instruction 為「文の文法として最もよいものを、1・2・3・4 から一つ選びなさい。」；question 含 ___ 挖空，測試助詞、接續詞或動詞變化。
+1. 漢字讀音題 (type:"vocab")：context 留空 ""；instruction 為「下線部の漢字の読み方として最もよいものを、1・2・3・4 から一つ選びなさい。」；question 必須為完整日文句且「絕對必須」用【】標記出欲測驗的目標字詞（連同該詞的送假名，例如「三浦さんは『来年は羊のように【穏やかな】年になってほしいです』と話していました。」），同時在 targetWord 填入一模一樣的目標詞（例如 "穏やかな"），絕不可遺漏【】標記！options 必須為 4 個完全互異、絕對不重複的平假名讀音（利用長短音、清濁音、促音或音訓讀差異設計干擾項）。
+2. 單字填空題 (type:"vocab")：context 留空 ""；instruction 為「（　）に入る最もよいものを、1・2・3・4 から一つ選びなさい。」；question 必須包含 ___（三個半形底線）挖空，選出最合文意且 4 個互異的單字。挖空處僅能替換該目標單字，不可漏掉前後相鄰的助詞或名詞。
+3. 文法助詞題 (type:"grammar")：context 留空 ""；instruction 為「文の文法として最もよいものを、1・2・3・4 から一つ選びなさい。」；question 必須包含 ___（三個半形底線）挖空，測試助詞、接續詞或動詞變化。
    - 【挖空位置與禁止漏字鐵則】：必須先構思完整日文句 verifiedFullSentence（例如「このアンケートは個人が記入するものですか。」），再將欲測驗的那「1 個目標助詞／接續詞」替換成 ___（例如考「が」時必須寫成「このアンケートは個人 ___ 記入するものですか。」）。嚴禁漏掉目標助詞前方的名詞（如漏掉「個人」寫成「このアンケートは ___ が記入するものですか。」）或漏掉「して」（如「勉強 ___ いる」配「を」），更嚴禁造成「___ が」配「が」這類助詞緊接助詞的錯誤！
    - 【無縫銜接與唯一解鐵則】：將 options[correctAnswerIndex] 直接代入 question 的 ___ 後，必須一字不差等於 verifiedFullSentence，且 4 個選項中僅能有唯一 1 個文法與語意完全成立的正解。
 4. 句子排序題 (type:"ordering")：
