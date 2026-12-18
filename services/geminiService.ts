@@ -447,7 +447,7 @@ const quizSchema = {
       orderedSegments: {
         type: Type.ARRAY,
         items: { type: Type.STRING },
-        description: "僅 ordering 題型必填：依①→②→③→④正確文法順序排列的 4 個互異純詞段（不可重複、不可含編號與句尾句號、不可與題幹前後文重複相同動詞）",
+        description: "僅 ordering 題型必填：依①→②→③→④正確文法順序排列的 4 個互異純詞段（須依自然日文文節切分，助詞與接續詞如 なら、から、ので、けど 等必須附屬於前詞，嚴禁拆開黏到下一個詞段開頭；不可重複、不可含編號與句尾句號、不可與題幹前後文重複相同動詞）",
       },
       starSlot: {
         type: Type.INTEGER,
@@ -1690,6 +1690,181 @@ const ensureReadingContextUnderline = (contextText: string, questionText: string
   return contextText;
 };
 
+const COMPOUND_PARTICLE_START_RE =
+  /^(?:について|にとって|に対して|に関して|によって|によると|において|における|につれて|にしたがって|を通じて|を通して|をもとに|を中心に|をはじめ|のもとに|とともに|として|といった|とはいえ|といっても|という|とは|である|であり|であった|ではない|ではなく|でも|でさえ|でしか)/;
+
+const MULTI_PARTICLE_PREFIX_RULES: Array<{
+  particle: string;
+  canAttach: (left: string, rem: string, right: string) => boolean;
+}> = [
+  {
+    particle: "けれども",
+    canAttach: (left, rem) => rem.length >= 2 && !/[、,，]$/.test(left),
+  },
+  {
+    particle: "けれど",
+    canAttach: (left, rem) => rem.length >= 2 && !/[、,，]$/.test(left),
+  },
+  {
+    particle: "けど",
+    canAttach: (left, rem) => rem.length >= 2 && !/[、,，]$/.test(left),
+  },
+  {
+    particle: "ながら",
+    canAttach: (left, rem) =>
+      rem.length >= 2 &&
+      left !== "しかし" &&
+      /([いきぎしちにびみりえけせてねへべめれ]|残念|昔|いつも|[\u4E00-\u9FFF])$/.test(left),
+  },
+  {
+    particle: "ばかり",
+    canAttach: (left, rem) => rem.length >= 2 && !/[、,，]$/.test(left),
+  },
+  {
+    particle: "から",
+    canAttach: (left, rem) =>
+      rem.length >= 2 &&
+      !/[がをにへ、,，]$/.test(left) &&
+      !/^(?:い|く|さ|だ|で|あげ|揚げ|す|て|っぽ|かう|か|む|み|め|り|れ|ず|な)/.test(rem),
+  },
+  {
+    particle: "ので",
+    canAttach: (left, rem) =>
+      rem.length >= 2 &&
+      !/[がをにへでと、,，]$/.test(left) &&
+      !/^(?:す|した|しょう|き|きた|きて|きる|きない|きません|きなかった)/.test(rem),
+  },
+  {
+    particle: "のに",
+    canAttach: (left, rem) =>
+      rem.length >= 2 &&
+      !/[がをへでと、,，]$/.test(left) &&
+      !/^(?:ほん|本|もつ|物|おい|がい|わ|く|し|て|る|れ)/.test(rem) &&
+      (/[\u4E00-\u9FFF々\u30A0-\u30FF]/.test(rem[0]) ||
+        /^[あいうえおかけこさしすせそたてとなはひふまみもやゆよわ]/.test(rem[0])),
+  },
+  {
+    particle: "なら",
+    canAttach: (left, rem) =>
+      rem.length >= 2 &&
+      !/(?:ては|では|なければ|なきゃ|なくちゃ|ねば)$/.test(left) &&
+      !/[がをにへで、,，]$/.test(left) &&
+      !/^(?:な|ぬ|ね|の|ば|ず|ぶ|べ|う|っ|ん|り|る|し$|しく|れる)/.test(rem),
+  },
+  {
+    particle: "たら",
+    canAttach: (left, rem) =>
+      rem.length >= 2 &&
+      !/[をがにへでと、,，]$/.test(left) &&
+      !/^(?:こ|す|な|ふ|い|く|れ|し)/.test(rem),
+  },
+  {
+    particle: "まで",
+    canAttach: (left, rem) => rem.length >= 2 && !/[がをにへ、,，]$/.test(left),
+  },
+  {
+    particle: "だけ",
+    canAttach: (left, rem) =>
+      rem.length >= 2 && !/[がをにへ、,，]$/.test(left) && !/^(?:ど|れ)/.test(rem),
+  },
+  {
+    particle: "ほど",
+    canAttach: (left, rem) =>
+      rem.length >= 2 && !/[がをにへ、,，]$/.test(left) && !/^(?:く|け|よ|い)/.test(rem),
+  },
+  {
+    particle: "こそ",
+    canAttach: (left, rem) =>
+      rem.length >= 2 && !/[、,，]$/.test(left) && !/^(?:どろ|泥|あど)/.test(rem),
+  },
+  {
+    particle: "さえ",
+    canAttach: (left, rem) =>
+      rem.length >= 2 && !/[、,，]$/.test(left) && !/^(?:ぎ|る|れ)/.test(rem),
+  },
+  {
+    particle: "って",
+    canAttach: (left, rem) =>
+      rem.length >= 2 && !/[、,，]$/.test(left) && !/^[っんー]/.test(rem),
+  },
+];
+
+const findBunsetsuPrefixToMove = (left: string, right: string): string => {
+  if (!left || !right || /[、,，。．.？！?!「『（(]$/.test(left)) {
+    return "";
+  }
+
+  for (const rule of MULTI_PARTICLE_PREFIX_RULES) {
+    if (right.startsWith(rule.particle)) {
+      const rem = right.slice(rule.particle.length);
+      if (rule.canAttach(left, rem, right)) {
+        return rule.particle;
+      }
+    }
+  }
+
+  if (right.startsWith("を")) {
+    const rem = right.slice(1);
+    if (rem.length >= 2 && !/[をが、,，]$/.test(left)) {
+      return "を";
+    }
+  }
+
+  if (!COMPOUND_PARTICLE_START_RE.test(right)) {
+    const first = right[0];
+    const rem = right.slice(1);
+    if (rem.length >= 2 && /^[\u4E00-\u9FFF々\u30A0-\u30FF]/.test(rem[0])) {
+      if ((first === "が" || first === "に" || first === "へ") && !/[がをにへでとはも、,，]$/.test(left)) {
+        return first;
+      }
+      if (first === "で" && !/[がをにへでとはも、,，]$/.test(left) && !/^来/.test(rem)) {
+        return first;
+      }
+      if (first === "と" && !/[がをにへでとはも、,，]$/.test(left) && !right.startsWith("と言う")) {
+        return first;
+      }
+      if (first === "の" && !/[がをにはもの、,，]$/.test(left)) {
+        return first;
+      }
+      if ((first === "は" || first === "も") && !/[がをへはも、,，]$/.test(left)) {
+        return first;
+      }
+    }
+  }
+
+  return "";
+};
+
+const normalizeOrderingSegmentBoundaries = (orderedSegs: string[]): string[] => {
+  if (orderedSegs.length !== 4) return orderedSegs;
+  const result = [...orderedSegs];
+
+  for (let pass = 0; pass < 2; pass++) {
+    let changed = false;
+    for (let i = 0; i < 3; i++) {
+      const left = result[i];
+      const right = result[i + 1];
+      const prefix = findBunsetsuPrefixToMove(left, right);
+      if (prefix) {
+        const candidate = [...result];
+        candidate[i] = `${left}${prefix}`;
+        candidate[i + 1] = right.slice(prefix.length).trimStart();
+        if (
+          candidate[i + 1].length >= 2 &&
+          new Set(candidate.map(normalizeOptionCompareKey)).size === 4
+        ) {
+          result[i] = candidate[i];
+          result[i + 1] = candidate[i + 1];
+          changed = true;
+        }
+      }
+    }
+    if (!changed) break;
+  }
+
+  return result;
+};
+
 const normalizeQuizQuestions = (list: any[], articleTexts: string[] = []): QuizQuestion[] => {
   return list.map((rawQ, idx) => {
     const q = { ...rawQ };
@@ -1704,9 +1879,10 @@ const normalizeQuizQuestions = (list: any[], articleTexts: string[] = []): QuizQ
       const baseSentence = String(q.sentence || q.question || "").trim();
       const starSlotIdx = detectStarSlotIndex(baseSentence, q.starSlot);
 
-      const orderedSegs: string[] = Array.isArray(q.orderedSegments)
+      const orderedSegsRaw: string[] = Array.isArray(q.orderedSegments)
         ? q.orderedSegments.slice(0, 4).map(cleanSegmentText).filter(Boolean)
         : [];
+      const orderedSegs = normalizeOrderingSegmentBoundaries(orderedSegsRaw);
 
       const fallbackScramble =
         Array.isArray(q.scrambleItems) && q.scrambleItems.length === 4
@@ -1970,6 +2146,7 @@ ${distributionNote}
    - 【禁止病句與動詞重複鐵則】：4 個詞段依正確順序串接後，與題幹前後文必須組成百分之百自然、無重複動詞、無漏字的標準日文完整句！嚴禁出現「買って買いました」「食べて食べます」「してしています」等重複相同動詞的病句，亦不可讓題幹結尾動詞與第 4 個詞段重複。
    - 【參考文章完整原句與禁止斷句鐵則】：若取材自上方「參考文章」，請務必依照原文章的完整句子呈現（從原句開頭到句號「。」），絕對不可擅自截斷後半句或提早加上「。」！若第 ④ 格詞段並非句子結尾述語（例如以「ことが」「ので」「ために」或助詞結尾），必須將原句後續的述語與結尾（如「大切です。」「続いています。」）完整保留在 ④＿＿ 後方。
    - 【防劇透鐵則】：絕對禁止將 orderedSegments 的詞段文字填入 ①、②、③★、④ 之間或 ④ 的後方。
+   - 【自然文節切分鐵則（嚴禁助詞跨格黏貼）】：4 個詞段必須依照「自然的日文文節／語意單位」切分，助詞與接續助詞（如 なら、たら、から、ので、のに、けど、けれど、ながら、ばかり、だけ、まで、が、を、に、へ、で、と、の、は、も 等）必須附著在前詞尾端，嚴禁拆開並黏到下一個選項開頭！例如應切為「買うなら」＋「どのような」（嚴禁錯切為「買う」＋「ならどのような」）；應切為「雨が降ったので」＋「中止になった」（嚴禁錯切為「雨が降った」＋「ので中止になった」）；應切為「友達と」＋「映画を見る」（嚴禁錯切為「友達」＋「と映画を見る」）。
    - 【唯一解嚴格規範】：4 個詞段在文法與語意上僅能有 1 種合法順序，嚴禁可互相對調的並列詞或無前文的對稱比較句。
    - 【最重要】：請務必填寫「orderedSegments」，內容必須嚴格按照「①→②→③→④ 正確文法順序」填入 4 個互異且不重複的純詞段（不可加編號與句號），並填寫「starSlot」（1~4 整數，對應 ★ 所在格位）；verifiedFullSentence 填寫完整無空白日文句子；questionReading 填寫完整句子平假名；questionTranslation 填寫流暢繁體中文翻譯；explanation 請僅用繁體中文解釋「這 4 個日文詞段之間的文法接續邏輯」（絕對不要自己寫選項編號 1/2/3/4、不要寫第幾格、也不要寫「★對應...」，系統會統一生成完全無矛盾的順序與答案格式）。
 5. 短文理解題 (type:"reading")：instruction 為「文章を読んで、次の問いに最も適した答えを選びなさい。」；每題 context 必須各自撰寫一篇 80~120 字完全獨立、不同生活或職場主題的日文短文（嚴禁重複相同句型模板），question 針對該短文提問。
