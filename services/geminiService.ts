@@ -435,7 +435,7 @@ const quizSchema = {
       type: { type: Type.STRING, enum: ["vocab", "grammar", "ordering", "reading"] },
       context: { type: Type.STRING, description: "僅 reading 題型填寫 80~120 字獨立日文短文，其餘題型留空字串" },
       instruction: { type: Type.STRING, description: "JLPT 作答指示語" },
-      question: { type: Type.STRING, description: "題幹句子（漢字讀音用【漢字】標記底線、填空用 ___、重組用 ①＿＿ ②＿＿ ③★＿＿ ④＿＿）" },
+      question: { type: Type.STRING, description: "題幹句子（漢字讀音用【漢字】標記底線、填空用 ___ 且底線前後與句中絕不可重複出現 options 內的詞彙或正解、重組用 ①＿＿ ②＿＿ ③★＿＿ ④＿＿）" },
       targetWord: {
         type: Type.STRING,
         description: "僅劃線題（漢字讀音題或下線部語意題）必填：題幹中要畫底線的目標日文詞彙（如「穏やかな」或「性能」），須與題幹內文字完全一致",
@@ -1458,12 +1458,81 @@ const cleanOrderingGrammarExplanation = (rawExplanation: string): string => {
   return kept.join("").trim();
 };
 
+const SINGLE_PARTICLES_FOR_DEDUP = new Set(["が", "を", "に", "へ", "で", "と", "は", "も"]);
+
+const isDuplicateRightSafeToStrip = (optNorm: string, rightNorm: string): boolean => {
+  if (!optNorm || !rightNorm || !rightNorm.startsWith(optNorm)) return false;
+  if (rightNorm.length <= optNorm.length) return false;
+  const after = rightNorm.slice(optNorm.length);
+
+  if (optNorm.length === 1) {
+    if (!SINGLE_PARTICLES_FOR_DEDUP.has(optNorm)) return false;
+    if (/^[んっゃゅょぁぃぅぇぉ]/.test(after)) return false;
+    // 避免誤切「です」「でした」「でしょう」「できる」「できた」等字詞開頭的「で」
+    if (optNorm === "で" && /^(?:す|した|しょう|き|きた|きて|きる|きない|きません|きなかった)/.test(after)) {
+      return false;
+    }
+    // 避免誤切「とは」「という」以外的固定詞或「には」？若前面是名詞且正解是助詞，去掉後方重複「に」通常正確
+    if (optNorm === "は" && /^(?:い|や|な|し|る|じ)/.test(after)) return false;
+    if (optNorm === "も" && /^(?:し|う|っ|ど|ち|の|り)/.test(after)) return false;
+    if (optNorm === "と" && /^(?:き|こ|も|て|り|め|お)/.test(after)) return false;
+    if (optNorm === "が" && /^(?:ん|い|っ)/.test(after)) return false;
+    if (optNorm === "の" && /^(?:る|っ|び|め|こ|ぼ|み|ん)/.test(after)) return false;
+    return true;
+  }
+
+  // 多字選項（例如「する」「して」「した」「から」「ので」「準備」等）緊接在 ___ 後方重複出現時，皆應移除重複詞
+  // 排除極少數疊詞（例如擬態語本身不會作為填空單獨疊用；若 optNorm 為純疊字則交由 verified 判定）
+  if (optNorm.length === 2 && optNorm[0] === optNorm[1]) return false;
+  return true;
+};
+
+const isDuplicateLeftSafeToStrip = (optNorm: string, leftNorm: string): boolean => {
+  if (!optNorm || !leftNorm || !leftNorm.endsWith(optNorm)) return false;
+  if (leftNorm.length <= optNorm.length) return false;
+
+  if (optNorm.length === 1) {
+    if (!SINGLE_PARTICLES_FOR_DEDUP.has(optNorm)) return false;
+    const before = leftNorm.slice(0, leftNorm.length - 1);
+    if (!before || /[、,，。．.「『（(\s]$/.test(before)) return false;
+    // 避免誤切雙字以上假名詞尾（例如「ともだち」？不會，但「ここで」等副詞尾端應保留）
+    if (/(?:ここ|そこ|あそこ|どこ|あと|こと|もの|ひと|ので|のに|まで|から|だけ|ほど)$/.test(leftNorm)) {
+      return false;
+    }
+    return true;
+  }
+
+  if (optNorm.length === 2 && optNorm[0] === optNorm[1]) return false;
+  return true;
+};
+
+const sanitizeNonOrderingExplanationOptionRefs = (
+  explanation: string,
+  correctAnswerIndex: number,
+  correctOption: string
+): string => {
+  if (!explanation) return explanation;
+  const correctNum = correctAnswerIndex + 1;
+  let cleaned = explanation;
+
+  // 修正 AI 因選項隨機洗牌而產生的過期選項編號（例如「故選 3。」但實際洗牌後正解為 4）
+  cleaned = cleaned.replace(
+    /(故選|應選|答案為|答案是|正確答案為|正確答案是|正確選項為|正確選項是|因此選|所以選)\s*(?:選項\s*)?(?:第\s*)?[1-4]\s*(?:號|個選項|項)?(?=[。．.！!？?\s]|$)/g,
+    (_, lead: string) =>
+      correctOption ? `${lead} ${correctNum}（${correctOption}）` : `${lead} ${correctNum}`
+  );
+  cleaned = cleaned.replace(/第\s*[1-4]\s*個選項/g, `第 ${correctNum} 個選項`);
+
+  return cleaned;
+};
+
 const verifyAndRepairBlankQuestion = (
   questionText: string,
   correctOption: string,
   verifiedSentenceRaw: string,
   explanationRaw: string = "",
-  articleTexts: string[] = []
+  articleTexts: string[] = [],
+  allOptions: string[] = []
 ): string => {
   if (!questionText.includes("___")) return questionText;
   const parts = questionText.split(/___+/);
@@ -1481,9 +1550,13 @@ const verifyAndRepairBlankQuestion = (
 
   const verified = cleanSegmentText(verifiedSentenceRaw).replace(/\s+/g, "");
   const verifiedNoPunct = verified.replace(/[。．.？！?!]+$/g, "");
+  const hasAdjacentDup =
+    isDuplicateRightSafeToStrip(optNorm, rightNorm) ||
+    isDuplicateLeftSafeToStrip(optNorm, leftNorm);
 
-  // 若直接代入正解即與 verifiedFullSentence 完全相符，表示無漏字與錯位
+  // 若直接代入正解即與 verifiedFullSentence 完全相符，且底線前後沒有出現重複正解詞（如「準備 ___ する必要があります」），才認定無誤
   if (
+    !hasAdjacentDup &&
     verified &&
     (`${leftNorm}${optNorm}${rightNorm}` === verifiedNoPunct ||
       `${leftNorm}${optNorm}${rightWithPunctNorm}` === verified)
@@ -1500,15 +1573,15 @@ const verifyAndRepairBlankQuestion = (
       const rightPos = restAfterLeft.lastIndexOf(rightNorm);
       if (rightPos >= 0) {
         const middle = restAfterLeft.slice(0, rightPos);
-        if (middle === optNorm) return questionText;
+        if (middle === optNorm && !hasAdjacentDup) return questionText;
 
-        // 情況 A1：題幹把 ___ 放在助詞前面，卻漏寫了前方名詞（例如：「このアンケートは ___ が記入するものですか。」配正解「が」）
+        // 情況 A1：題幹把 ___ 放在正解前面，導致底線後方重複出現正解（例如：「準備 ___ する必要があります」配「する」或「___ が記入する」配「が」）
         if (rightNorm.startsWith(optNorm) && rightNorm.length > optNorm.length && middle.length <= 20) {
           const rightWithoutOpt = rightTrimmed.slice(optNorm.length).trimStart();
           return `${leftRaw.trimEnd()}${middle} ___ ${rightWithoutOpt}`;
         }
 
-        // 情況 A2：題幹左側尾端重複包含了正解助詞（例如：「友達に ___ 会う」配正解「に」）
+        // 情況 A2：題幹左側尾端重複包含了正解（例如：「友達に ___ 会う」配「に」或「準備する ___ 必要があります」配「する」）
         if (middle === "" && leftNorm.endsWith(optNorm) && leftNorm.length > optNorm.length) {
           const leftTrimmed = leftRaw.trimEnd();
           return `${leftTrimmed.slice(0, leftTrimmed.length - optNorm.length)} ___ ${rightTrimmed}`;
@@ -1573,7 +1646,7 @@ const verifyAndRepairBlankQuestion = (
     return null;
   };
 
-  if (verified) {
+  if (verified && !verified.includes(`${optNorm}${optNorm}`)) {
     const repaired = tryRepairAgainstSentence(verified);
     if (repaired && repaired !== questionText) {
       return repaired;
@@ -1593,25 +1666,57 @@ const verifyAndRepairBlankQuestion = (
     }
   }
 
-  // 最後防線：若右側直接以與正確選項相同的格助詞開頭（避免出現「___ が」搭配「が」的雙助詞病句）
-  const SINGLE_PARTICLES = new Set(["が", "を", "に", "へ", "で", "と", "は", "も"]);
-  if (
-    SINGLE_PARTICLES.has(optNorm) &&
-    rightNorm.startsWith(optNorm) &&
-    rightNorm.length > optNorm.length &&
-    !verified.includes(`${optNorm}${optNorm}`)
-  ) {
-    const rightWithoutOpt = rightTrimmed.slice(optNorm.length).trimStart();
-    if (!/^[んっゃゅょぁぃぅぇぉ]/.test(rightWithoutOpt)) {
-      const quotedMatches = Array.from(explanationRaw.matchAll(/[「『]([^」』]{1,12})[」』]/g))
-        .map((m) => m[1].trim())
-        .filter((w) => w && w !== optNorm && !SINGLE_PARTICLES.has(w) && !leftNorm.includes(w) && !rightNorm.includes(w));
+  // 最後防線 1 & 2：底線右側或左側（含兩側同時）緊接著出現與正解相同的詞彙（含「する」「して」「した」等多字詞以及單字助詞）
+  const stripRight = isDuplicateRightSafeToStrip(optNorm, rightNorm);
+  const stripLeft = isDuplicateLeftSafeToStrip(optNorm, leftNorm);
+  if (stripRight || stripLeft) {
+    let nextLeft = leftRaw.trimEnd();
+    let nextRight = rightTrimmed;
 
-      const inferredNoun = quotedMatches.find((w) => /^[\u4E00-\u9FFF\u30A0-\u30FF]{1,10}$/.test(w)) || "";
-      if (inferredNoun) {
-        return `${leftRaw.trimEnd()}${inferredNoun} ___ ${rightWithoutOpt}`;
+    if (stripRight) {
+      const rightWithoutOpt = rightTrimmed.slice(optNorm.length).trimStart();
+      if (optNorm.length === 1 && !stripLeft) {
+        const quotedMatches = Array.from(explanationRaw.matchAll(/[「『]([^」』]{1,12})[」』]/g))
+          .map((m) => m[1].trim())
+          .filter(
+            (w) =>
+              w &&
+              w !== optNorm &&
+              !SINGLE_PARTICLES_FOR_DEDUP.has(w) &&
+              !leftNorm.includes(w) &&
+              !rightNorm.includes(w)
+          );
+
+        const inferredNoun =
+          quotedMatches.find((w) => /^[\u4E00-\u9FFF\u30A0-\u30FF]{1,10}$/.test(w)) || "";
+        if (inferredNoun) {
+          nextLeft = `${nextLeft}${inferredNoun}`;
+        }
       }
-      return `${leftRaw.trimEnd()} ___ ${rightWithoutOpt}`;
+      nextRight = rightWithoutOpt;
+    }
+
+    if (stripLeft) {
+      nextLeft = nextLeft.slice(0, nextLeft.length - optNorm.length).trimEnd();
+    }
+
+    return `${nextLeft} ___ ${nextRight}`;
+  }
+
+  // 最後防線 3：選項整組都是某詞彙（如「する」變化形：して／すれば／した／する），而底線右側卻直接殘留該詞（如「する」）
+  const normalizedOpts = allOptions.map((o) => o.replace(/\s+/g, "")).filter(Boolean);
+  if (normalizedOpts.length === 4) {
+    const isSuruSet = normalizedOpts.every((o) =>
+      /^(?:する|して|した|すれば|しない|します|しました|しません|しませんでした|しよう|される|させる|しろ|せよ|すれ)$/.test(
+        o
+      )
+    );
+    if (isSuruSet) {
+      const straySuru = rightNorm.match(/^(?:する|して|した|すれば|しない|します|しました)/);
+      if (straySuru && !verified.includes(`${optNorm}${straySuru[0]}`)) {
+        const rightWithoutStray = rightTrimmed.slice(straySuru[0].length).trimStart();
+        return `${leftRaw.trimEnd()} ___ ${rightWithoutStray}`;
+      }
     }
   }
 
@@ -2366,7 +2471,8 @@ const normalizeQuizQuestions = (list: any[], articleTexts: string[] = []): QuizQ
           correctOpt,
           verifiedSentenceStr,
           String(q.explanation || ""),
-          articleTexts
+          articleTexts,
+          finalOptions
         );
       }
 
@@ -2410,6 +2516,15 @@ const normalizeQuizQuestions = (list: any[], articleTexts: string[] = []): QuizQ
           instructionStr
         );
       }
+    } else if (normalizedQuestion.includes("___")) {
+      normalizedQuestion = verifyAndRepairBlankQuestion(
+        normalizedQuestion,
+        correctOpt,
+        verifiedSentenceStr,
+        String(q.explanation || ""),
+        articleTexts,
+        finalOptions
+      );
     }
 
     let normalizedContext = isReading
@@ -2418,6 +2533,12 @@ const normalizeQuizQuestions = (list: any[], articleTexts: string[] = []): QuizQ
     if (isReading && normalizedContext) {
       normalizedContext = ensureReadingContextUnderline(normalizedContext, normalizedQuestion);
     }
+
+    const syncedExplanation = sanitizeNonOrderingExplanationOptionRefs(
+      String(q.explanation || ""),
+      finalIdx,
+      correctOpt
+    );
 
     return {
       ...q,
@@ -2428,6 +2549,7 @@ const normalizeQuizQuestions = (list: any[], articleTexts: string[] = []): QuizQ
       options: finalOptions,
       correctAnswerIndex: finalIdx,
       answer: finalIdx,
+      explanation: syncedExplanation,
     };
   });
 };
@@ -2460,10 +2582,10 @@ ${distributionNote}
 
 【各題型規格】
 1. 漢字讀音題 (type:"vocab")：context 留空 ""；instruction 為「下線部の漢字の読み方として最もよいものを、1・2・3・4 から一つ選びなさい。」；question 必須為完整日文句且「絕對必須」用【】標記出欲測驗的目標字詞（連同該詞的送假名，例如「三浦さんは『来年は羊のように【穏やかな】年になってほしいです』と話していました。」），同時在 targetWord 填入一模一樣的目標詞（例如 "穏やかな"），絕不可遺漏【】標記！options 必須為 4 個完全互異、絕對不重複的平假名讀音（利用長短音、清濁音、促音或音訓讀差異設計干擾項）。
-2. 單字填空題 (type:"vocab")：context 留空 ""；instruction 為「（　）に入る最もよいものを、1・2・3・4 から一つ選びなさい。」；question 必須包含 ___（三個半形底線）挖空，選出最合文意且 4 個互異的單字。挖空處僅能替換該目標單字，不可漏掉前後相鄰的助詞或名詞。
+2. 單字填空題 (type:"vocab")：context 留空 ""；instruction 為「（　）に入る最もよいものを、1・2・3・4 から一つ選びなさい。」；question 必須包含 ___（三個半形底線）挖空，選出最合文意且 4 個互異的單字。挖空處僅能替換該目標單字，不可漏掉前後相鄰的助詞或名詞，且題幹底線前後與句中任何位置「嚴禁」重複出現選項裡的單字或正解動詞（例如：考「する」時必須寫成「今夜は早く荷物を準備 ___ 必要があります。」，嚴禁寫成「今夜は早く荷物を準備 ___ する必要があります。」造成選項與題幹重複出現「する」）。
 3. 文法助詞題 (type:"grammar")：context 留空 ""；instruction 為「文の文法として最もよいものを、1・2・3・4 から一つ選びなさい。」；question 必須包含 ___（三個半形底線）挖空，測試助詞、接續詞或動詞變化。
-   - 【挖空位置與禁止漏字鐵則】：必須先構思完整日文句 verifiedFullSentence（例如「このアンケートは個人が記入するものですか。」），再將欲測驗的那「1 個目標助詞／接續詞」替換成 ___（例如考「が」時必須寫成「このアンケートは個人 ___ 記入するものですか。」）。嚴禁漏掉目標助詞前方的名詞（如漏掉「個人」寫成「このアンケートは ___ が記入するものですか。」）或漏掉「して」（如「勉強 ___ いる」配「を」），更嚴禁造成「___ が」配「が」這類助詞緊接助詞的錯誤！
-   - 【無縫銜接與唯一解鐵則】：將 options[correctAnswerIndex] 直接代入 question 的 ___ 後，必須一字不差等於 verifiedFullSentence，且 4 個選項中僅能有唯一 1 個文法與語意完全成立的正解。
+   - 【挖空位置與禁止重複／漏字鐵則】：必須先構思完整日文句 verifiedFullSentence（例如「このアンケートは個人が記入するものですか。」或「今夜は早く荷物を準備する必要があります。」），再將欲測驗的那「1 個目標詞彙／助詞／動詞活用形」完整替換成 ___（例如考「が」時必須寫成「このアンケートは個人 ___ 記入するものですか。」；考「する」時必須寫成「今夜は早く荷物を準備 ___ 必要があります。」）。嚴禁把選項裡的字詞或活用原型殘留在 ___ 前後或題幹其他位置（嚴禁出現「準備 ___ する必要があります。」配「する」、「友達 ___ に会う」配「に」、「___ が記入する」配「が」），也嚴禁漏掉目標助詞前方的名詞或漏掉「して」（如「勉強 ___ いる」配「を」）。
+   - 【無縫銜接與唯一解鐵則】：將 options[correctAnswerIndex] 直接代入 question 的 ___ 後，必須一字不差等於 verifiedFullSentence，絕不可出現任何疊詞／重複動詞（如「準備するする」），且 4 個選項中僅能有唯一 1 個文法與語意完全成立的正解。
 4. 句子排序題 (type:"ordering")：
    - context 留空 ""；instruction 為「★ に入る最もよいものを、1・2・3・4 から一つ選びなさい。」。
    - sentence 必須為「前置語境 ＋ 緊鄰的 ①＿＿ ②＿＿ ③★＿＿ ④＿＿ ＋ 完整句尾結語」的標準空白格式（例如：「お祝いの席で ①＿＿ ②＿＿ ③★＿＿ ④＿＿ 食べられます。」）。
@@ -2479,7 +2601,7 @@ ${distributionNote}
 【嚴格規定】
 - 每一題都必須填寫 verifiedFullSentence（將正解代入題幹後的完整日文句），並自我檢查文法與接續完全無誤後再輸出。
 - 每一題的 options 必須是 4 個內容完全不重複的純文字選項（絕對不可有兩個相同選項，禁止 A./1. 等前綴，結尾不可加句號），correctAnswerIndex 為 0~3 並確切指向正解。
-- 每題必附 questionReading（完整句子平假名）、questionTranslation（繁中翻譯）與繁體中文 explanation（請直接引用正確日文詞彙解釋，勿寫「第1個選項」等編號）。
+- 每題必附 questionReading（完整句子平假名）、questionTranslation（繁中翻譯）與繁體中文 explanation（請直接引用正確日文詞彙解釋，嚴禁寫「故選 3」「應選 2」「第1個選項」等選項編號，因為系統會打亂選項順序）。
 - 嚴禁 Emoji 與程式碼字樣（禁止 \\n 字面值與反引號）。
 請直接回傳剛好 ${safeCount} 題的 JSON 陣列。`;
 
