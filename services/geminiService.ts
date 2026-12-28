@@ -11,7 +11,34 @@ import {
 const PRIMARY_MODEL = "gemini-3.8-flash";
 const FALLBACK_MODEL = "gemini-3.5-flash-lite";
 const DEFAULT_TIMEOUT_MS = 20000;
-const QUIZ_TIMEOUT_MS = 35000;
+const QUIZ_TIMEOUT_MS = 40000;
+
+const QUIZ_SYSTEM_INSTRUCTION = `你是嚴謹的 JLPT 日語出題與校對專家。請在生成測驗題 JSON 時，嚴格遵守以下 6 大鐵則，並對每一題執行「輸出前自我檢查（Self-Check）」，有任何一項不合格必須當場修正後才能輸出：
+
+【六大鐵則】
+1. 題幹零破梗：question 與 sentence 內嚴禁出現答案、整句平假名讀音或中文翻譯。
+2. 嚴禁破壞原文與硬塞助詞（文法／單字填空題）：
+   - 從使用者提供的文章或新聞改寫填空題時，挖空處（___）的答案必須是原句本來就存在且唯一的字詞。
+   - 嚴禁把原本只有頓號（、）的地方硬改成「の、」或硬塞不存在的助詞（如原文為「東京、大阪」，不可改成「東京 ___ 、大阪」）。
+   - 禁止出現多個選項代入都通順（例如「の」與「に」皆通）的模糊題。
+   - 挖空處前後字詞必須與正解嚴格無縫銜接，嚴禁漏字（如「勉強 ___ いる」配「を」缺少「して」）或重複字（如「準備 ___ する必要があります」配「する」）。
+3. 星號排序題（①＿＿ ②＿＿ ③★＿＿ ④＿＿）三大死規矩：
+   - 4 個選項 100% 必須全部用到：選項是把完整句子切出來的 4 個碎片，絕非干擾項；嚴禁多出未用到的詞彙（如「より」「のに」），也不得遺漏任何一塊。
+   - 嚴禁與題幹重複：題幹前後文已出現的動詞、詞幹或字詞（如「買いました」「なくなる」「決めました」），絕不可再次出現在選項中（嚴禁「買って買いました」「亡くなくなる」）。
+   - 依自然日文文節切分：助詞與接續詞（なら、たら、から、ので、のに、けど、けれど、ながら、ばかり、だけ、まで、が、を、に、へ、で、と、の、は、も）必須附著在前詞尾端，嚴禁拆開黏到下一個選項開頭（應切為「買うなら」＋「どのような」，不可切為「買う」＋「ならどのような」）。
+4. 假名讀音與中文翻譯必須 100% 精準：
+   - questionReading 必須與完整還原後的句子逐字嚴格對應，外來語片假名必須忠實轉寫為對應平假名（例如「リチウムイオン電池」必須為「りちうむいおんでんち」，嚴禁錯拼為「りちうみおんできせる」），助詞讀音亦不可誤標（如「か」不可標成「じ」）。
+   - questionTranslation 必須為自然流暢的繁體中文，不可生硬直譯或語氣矛盾。
+5. 解析說明格式統一且絕不矛盾：
+   - 排序題的 explanation 請具體說明 4 個日文碎片之間「誰修飾誰、為何接該助詞、如何順接回句尾」，嚴禁罐頭廢話（如「請依修飾語置於被修飾語前判斷」），也不要自行填寫選項編號 1~4 或 ★ 格位（系統會統一輸出【完整句子】【整句讀音】【中文翻譯】【正確順序】【★ 正確答案】【文法解析】）。
+   - 非排序題的 explanation 請直接引用正確日文詞彙，嚴禁寫「故選 3」「應選 2」「第 1 個選項」等編號。
+6. 輸出前強制自我檢查（Self-Check，每題必做）：
+   - 檢查 1：把正確選項填回題幹後，是否為 100% 道地、無重複字、無缺字的日文句子？
+   - 檢查 2：（填空題若取材自文章）是否保留原句結構而未硬塞不存在的助詞（如把「、」改成「の、」）？
+   - 檢查 3：（排序題）4 個選項是否 100% 全部出現在完整句子裡、依自然文節切分、且與題幹無重複？
+   - 檢查 4：questionReading 是否有任何假名拼錯或外來語漏音？
+   - 檢查 5：正確答案索引與【文法解析】內容是否完全一致、無矛盾？
+   若有任一項不合格，必須當場修正後再輸出最終 JSON。`;
 
 const getGeminiApiKey = (): string => {
   const viteKey =
@@ -92,21 +119,34 @@ const mapGeminiError = (err: any, actionLabel: string): Error => {
   return new Error(rawMsg ? `${actionLabel}失敗：${rawMsg}` : `${actionLabel}失敗，請稍後再試。`);
 };
 
+interface GeminiCallOptions {
+  systemInstruction?: string;
+  temperature?: number;
+}
+
 const generateJsonWithModel = async <T>(
   model: string,
   contents: string,
   responseSchema: any,
-  timeoutMs: number
+  timeoutMs: number,
+  options?: GeminiCallOptions
 ): Promise<T> => {
   const client = getAiClient();
+  const config: Record<string, any> = {
+    responseMimeType: "application/json",
+    responseSchema,
+  };
+  if (options?.systemInstruction) {
+    config.systemInstruction = options.systemInstruction;
+  }
+  if (typeof options?.temperature === "number") {
+    config.temperature = options.temperature;
+  }
   const response = await withTimeout(
     client.models.generateContent({
       model,
       contents,
-      config: {
-        responseMimeType: "application/json",
-        responseSchema,
-      },
+      config,
     }),
     timeoutMs
   );
@@ -126,10 +166,11 @@ const callGeminiJson = async <T>(
   contents: string,
   responseSchema: any,
   actionLabel: string,
-  timeoutMs: number = DEFAULT_TIMEOUT_MS
+  timeoutMs: number = DEFAULT_TIMEOUT_MS,
+  options?: GeminiCallOptions
 ): Promise<T> => {
   try {
-    return await generateJsonWithModel<T>(PRIMARY_MODEL, contents, responseSchema, timeoutMs);
+    return await generateJsonWithModel<T>(PRIMARY_MODEL, contents, responseSchema, timeoutMs, options);
   } catch (primaryErr: any) {
     if (isAuthError(primaryErr)) {
       console.error(`[日本語ごご！] ${actionLabel}驗證失敗:`, primaryErr);
@@ -142,7 +183,7 @@ const callGeminiJson = async <T>(
     );
 
     try {
-      return await generateJsonWithModel<T>(FALLBACK_MODEL, contents, responseSchema, timeoutMs);
+      return await generateJsonWithModel<T>(FALLBACK_MODEL, contents, responseSchema, timeoutMs, options);
     } catch (fallbackErr: any) {
       console.error(`[日本語ごご！] 備援模型 ${FALLBACK_MODEL} ${actionLabel}亦失敗:`, fallbackErr);
       throw mapGeminiError(fallbackErr, actionLabel);
@@ -462,8 +503,8 @@ const quizSchema = {
         type: Type.STRING,
         description: "將正確答案（或4個順序詞段）直接代入題幹後形成的完整日文句，用以確保 4 個詞段 100% 全數用到、無漏字（如缺少して）、無多餘干擾詞、無重複動詞／詞幹（如「買って買いました」「亡くなくなる」）且文法完全正確",
       },
-      questionReading: { type: Type.STRING, description: "完整句子的平假名讀音（重組題與填空題請填寫完整還原後全句的讀音）" },
-      questionTranslation: { type: Type.STRING, description: "完整句子的繁體中文翻譯（重組題與填空題請務必填寫完整還原後全句的繁體中文翻譯）" },
+      questionReading: { type: Type.STRING, description: "與完整句子 100% 逐字對應的平假名讀音（片假名外來語須忠實轉寫，如 リチウムイオン電池 → りちうむいおんでんち，嚴禁錯拼、漏音或亂碼）" },
+      questionTranslation: { type: Type.STRING, description: "自然流暢、語意無矛盾的完整句子繁體中文翻譯" },
       options: { type: Type.ARRAY, items: { type: Type.STRING }, description: "一般選擇題為 4 個互異純文字選項；重組題（ordering）必須「嚴格等於」orderedSegments 打亂後的 4 個完整句子碎片（100% 全部拼回句子，嚴禁塞入干擾詞），無 A/1 前綴、無結尾句號" },
       correctAnswerIndex: { type: Type.INTEGER, description: "正解索引 0~3" },
       explanation: { type: Type.STRING, description: "繁體中文詳解（排序題請具體說明這 4 個日文碎片各自如何接續、誰修飾誰、為何接該助詞，禁止罐頭廢話，嚴禁寫出選項編號 1~4 或 ★ 位置，系統會統一產生【正確順序】與標準格式）" },
@@ -1355,10 +1396,116 @@ const splitMiddleIntoFourBunsetsu = (middleRaw: string): string[] | null => {
 const isCannedOrderingExplanation = (text: string): boolean => {
   return (
     !text ||
-    /請依修飾語置於被修飾語前及助詞接續順序判斷/.test(text) ||
-    /請依日語修飾與助詞接續規則排列完整句子/.test(text) ||
-    /依日語修飾與助詞接續順序排列/.test(text)
+    /請依修飾語置於被修飾語前/.test(text) ||
+    /請依日語修飾與助詞接續規則/.test(text) ||
+    /依日語修飾與助詞接續順序排列/.test(text) ||
+    /請依日語語序|依日文文法順序排列|請根據句意排列|依修飾語在前/.test(text)
   );
+};
+
+const katakanaToHiragana = (text: string): string =>
+  String(text || "").replace(/[\u30A1-\u30F6]/g, (ch) =>
+    String.fromCharCode(ch.charCodeAt(0) - 0x60)
+  );
+
+const calcLevenshtein = (a: string, b: string): number => {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  const dp: number[] = Array.from({ length: n + 1 }, (_, i) => i);
+  for (let i = 1; i <= m; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const temp = dp[j];
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + cost);
+      prev = temp;
+    }
+  }
+  return dp[n];
+};
+
+const sanitizeQuestionReading = (rawReading: string, fullSentence: string): string => {
+  let reading = String(rawReading || "")
+    .replace(/\\n/g, " ")
+    .replace(/<\/?[a-zA-Z][^>]*>/g, "")
+    .replace(/`/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!reading) return "";
+  // 剔除明顯夾雜中文解說或嚴重長度異常的亂碼讀音
+  if (/(?:選項|編號|正解|答案|修飾語|請依|因為所以|文法解析)/.test(reading)) {
+    return "";
+  }
+  const cleanFull = String(fullSentence || "").replace(/[\s　]/g, "");
+  if (cleanFull.length >= 6) {
+    const ratio = reading.replace(/\s+/g, "").length / cleanFull.length;
+    if (ratio < 0.45 || ratio > 3.5) {
+      return "";
+    }
+  }
+
+  // 自動校正外來語片假名轉平假名時的漏字與錯拼（例如 リチウムイオン → りちうみおん 自動修正為 りちうむいおん）
+  const kataWords = Array.from(cleanFull.matchAll(/[\u30A1-\u30F6ー]{3,}/g)).map((m) => m[0]);
+  for (const kata of kataWords) {
+    const expected = katakanaToHiragana(kata);
+    if (!expected || expected.length < 3) continue;
+    if (reading.includes(kata)) {
+      reading = reading.split(kata).join(expected);
+      continue;
+    }
+    if (reading.includes(expected)) continue;
+
+    // 模糊比對並修正近似錯拼片段
+    const minWin = Math.max(2, expected.length - 1);
+    const maxWin = expected.length + 1;
+    const maxDist = expected.length >= 6 ? 2 : 1;
+    let bestStart = -1;
+    let bestLen = 0;
+    let bestDist = Infinity;
+
+    for (let i = 0; i <= reading.length - minWin; i++) {
+      // 僅比對假名連續片段，避免跨越標點符號
+      for (let len = minWin; len <= maxWin && i + len <= reading.length; len++) {
+        const slice = reading.slice(i, i + len);
+        if (!/^[\u3040-\u309F\u30A0-\u30FFー]+$/.test(slice)) continue;
+        const sliceHira = katakanaToHiragana(slice);
+        if (sliceHira[0] !== expected[0] && sliceHira[sliceHira.length - 1] !== expected[expected.length - 1]) {
+          continue;
+        }
+        const dist = calcLevenshtein(sliceHira, expected);
+        if (dist > 0 && dist <= maxDist && dist < bestDist) {
+          bestDist = dist;
+          bestStart = i;
+          bestLen = len;
+        }
+      }
+    }
+
+    if (bestStart >= 0 && bestLen > 0) {
+      reading = reading.slice(0, bestStart) + expected + reading.slice(bestStart + bestLen);
+    }
+  }
+
+  return reading.trim();
+};
+
+const preventOrderingDuplicatePrefix = (orderedSegs: string[], prefix: string): string => {
+  if (orderedSegs.length !== 4 || !prefix) return prefix;
+  const s0 = orderedSegs[0];
+  let cleanPrefix = prefix.trim();
+  if (!cleanPrefix || !s0) return cleanPrefix;
+
+  if (s0.length >= 2 && cleanPrefix.endsWith(s0)) {
+    return cleanPrefix.slice(0, cleanPrefix.length - s0.length).trim();
+  }
+  if (/[をがにへでとはも]$/.test(cleanPrefix) && s0.startsWith(cleanPrefix[cleanPrefix.length - 1])) {
+    return cleanPrefix.slice(0, cleanPrefix.length - 1).trim();
+  }
+  return cleanPrefix;
 };
 
 const describeSegmentTransition = (left: string, right: string): string => {
@@ -2301,9 +2448,11 @@ const normalizeQuizQuestions = (list: any[], articleTexts: string[] = []): QuizQ
         resolvedOrderedSegs.length === 4 &&
         new Set(resolvedOrderedSegs.map(normalizeOptionCompareKey)).size === 4
       ) {
-        // 再次確保句尾與第 4 格絕無重複動詞／詞幹（如「亡く」＋「なくなる」）
+        // 再次確保句首與第 1 格、句尾與第 4 格絕無重複動詞／詞幹（如「亡く」＋「なくなる」）
+        const safePrefix = preventOrderingDuplicatePrefix(resolvedOrderedSegs, prefix);
         const safeSuffix = preventOrderingDuplicateVerb(resolvedOrderedSegs, suffix);
-        if (safeSuffix !== suffix) {
+        if (safePrefix !== prefix || safeSuffix !== suffix) {
+          prefix = safePrefix;
           suffix = safeSuffix;
           const markers = ["①", "②", "③", "④"];
           const slotsStr = markers
@@ -2329,7 +2478,7 @@ const normalizeQuizQuestions = (list: any[], articleTexts: string[] = []): QuizQ
         const starOptionNum = correctIdx + 1;
         const combinedPhrase = resolvedOrderedSegs.join("");
         const fullRestoredSentence = reconstructFullSentence(normalizedSentence, combinedPhrase);
-        const readingText = String(q.questionReading || "").trim();
+        const readingText = sanitizeQuestionReading(String(q.questionReading || ""), fullRestoredSentence);
         const translationText = String(q.questionTranslation || "").trim();
 
         const cleanGrammarNote = cleanOrderingGrammarExplanation(String(q.explanation || ""));
@@ -2398,14 +2547,15 @@ const normalizeQuizQuestions = (list: any[], articleTexts: string[] = []): QuizQ
         .join(" → ");
       const fullRestoredFallback =
         verifiedFullRaw || reconstructFullSentence(normalizedSentence, fallbackOrder.join(""));
+      const sanitizedFallbackReading = sanitizeQuestionReading(readingText, fullRestoredFallback);
       const cleanRawExp = cleanOrderingGrammarExplanation(String(q.explanation || ""));
       const concreteGrammarFallback = buildConcreteOrderingExplanation(prefix, fallbackOrder, suffix);
 
       const fallbackExplanationParts: string[] = [
         `【完整句子】：${fullRestoredFallback}`,
       ];
-      if (readingText) {
-        fallbackExplanationParts.push(`【整句讀音】：${readingText}`);
+      if (sanitizedFallbackReading) {
+        fallbackExplanationParts.push(`【整句讀音】：${sanitizedFallbackReading}`);
       }
       if (translationText) {
         fallbackExplanationParts.push(`【中文翻譯】：${translationText}`);
@@ -2426,7 +2576,7 @@ const normalizeQuizQuestions = (list: any[], articleTexts: string[] = []): QuizQ
         context: "",
         sentence: normalizedSentence,
         question: normalizedSentence,
-        questionReading: readingText,
+        questionReading: sanitizedFallbackReading,
         questionTranslation: translationText,
         scrambleItems: dedupedFallback.options,
         options: dedupedFallback.options,
@@ -2539,6 +2689,10 @@ const normalizeQuizQuestions = (list: any[], articleTexts: string[] = []): QuizQ
       finalIdx,
       correctOpt
     );
+    const sanitizedReading = sanitizeQuestionReading(
+      String(q.questionReading || ""),
+      verifiedSentenceStr || normalizedQuestion
+    );
 
     return {
       ...q,
@@ -2546,6 +2700,7 @@ const normalizeQuizQuestions = (list: any[], articleTexts: string[] = []): QuizQ
       type: qType,
       context: normalizedContext,
       question: normalizedQuestion,
+      questionReading: sanitizedReading,
       options: finalOptions,
       correctAnswerIndex: finalIdx,
       answer: finalIdx,
@@ -2584,6 +2739,7 @@ ${distributionNote}
 1. 漢字讀音題 (type:"vocab")：context 留空 ""；instruction 為「下線部の漢字の読み方として最もよいものを、1・2・3・4 から一つ選びなさい。」；question 必須為完整日文句且「絕對必須」用【】標記出欲測驗的目標字詞（連同該詞的送假名，例如「三浦さんは『来年は羊のように【穏やかな】年になってほしいです』と話していました。」），同時在 targetWord 填入一模一樣的目標詞（例如 "穏やかな"），絕不可遺漏【】標記！options 必須為 4 個完全互異、絕對不重複的平假名讀音（利用長短音、清濁音、促音或音訓讀差異設計干擾項）。
 2. 單字填空題 (type:"vocab")：context 留空 ""；instruction 為「（　）に入る最もよいものを、1・2・3・4 から一つ選びなさい。」；question 必須包含 ___（三個半形底線）挖空，選出最合文意且 4 個互異的單字。挖空處僅能替換該目標單字，不可漏掉前後相鄰的助詞或名詞，且題幹底線前後與句中任何位置「嚴禁」重複出現選項裡的單字或正解動詞（例如：考「する」時必須寫成「今夜は早く荷物を準備 ___ 必要があります。」，嚴禁寫成「今夜は早く荷物を準備 ___ する必要があります。」造成選項與題幹重複出現「する」）。
 3. 文法助詞題 (type:"grammar")：context 留空 ""；instruction 為「文の文法として最もよいものを、1・2・3・4 から一つ選びなさい。」；question 必須包含 ___（三個半形底線）挖空，測試助詞、接續詞或動詞變化。
+   - 【嚴禁破壞原文／硬塞助詞鐵則】：從參考文章改寫填空題時，___ 的正解必須是「原句中本來就存在且唯一正確的字詞」！嚴禁把原本只有頓號（、）的地方硬改成「の、」或硬塞不存在的助詞（如原文為「東京、大阪」，不可改寫成「東京 ___ 、大阪」配「の」）。嚴禁出現多個選項代入都通順（如「の」與「に」皆通）的模糊題！
    - 【挖空位置與禁止重複／漏字鐵則】：必須先構思完整日文句 verifiedFullSentence（例如「このアンケートは個人が記入するものですか。」或「今夜は早く荷物を準備する必要があります。」），再將欲測驗的那「1 個目標詞彙／助詞／動詞活用形」完整替換成 ___（例如考「が」時必須寫成「このアンケートは個人 ___ 記入するものですか。」；考「する」時必須寫成「今夜は早く荷物を準備 ___ 必要があります。」）。嚴禁把選項裡的字詞或活用原型殘留在 ___ 前後或題幹其他位置（嚴禁出現「準備 ___ する必要があります。」配「する」、「友達 ___ に会う」配「に」、「___ が記入する」配「が」），也嚴禁漏掉目標助詞前方的名詞或漏掉「して」（如「勉強 ___ いる」配「を」）。
    - 【無縫銜接與唯一解鐵則】：將 options[correctAnswerIndex] 直接代入 question 的 ___ 後，必須一字不差等於 verifiedFullSentence，絕不可出現任何疊詞／重複動詞（如「準備するする」），且 4 個選項中僅能有唯一 1 個文法與語意完全成立的正解。
 4. 句子排序題 (type:"ordering")：
@@ -2595,17 +2751,27 @@ ${distributionNote}
    - 【防劇透鐵則】：絕對禁止將 orderedSegments 的詞段文字填入 ①、②、③★、④ 之間或 ④ 的後方。
    - 【自然文節切分鐵則（嚴禁助詞跨格黏貼）】：4 個詞段必須依照「自然的日文文節／語意單位」切分，助詞與接續助詞（如 なら、たら、から、ので、のに、けど、けれど、ながら、ばかり、だけ、まで、が、を、に、へ、で、と、の、は、も 等）必須附著在前詞尾端，嚴禁拆開並黏到下一個選項開頭！例如應切為「買うなら」＋「どのような」（嚴禁錯切為「買う」＋「ならどのような」）；應切為「雨が降ったので」＋「中止になった」（嚴禁錯切為「雨が降った」＋「ので中止になった」）；應切為「友達と」＋「映画を見る」（嚴禁錯切為「友達」＋「と映画を見る」）。
    - 【唯一解嚴格規範】：4 個詞段在文法與語意上僅能有 1 種合法順序，嚴禁可互相對調的並列詞或無前文的對稱比較句。
-   - 【最重要欄位要求】：請務必填寫「orderedSegments」（嚴格依「①→②→③→④ 正確文法順序」填入 4 個互異且 100% 用於句中的純詞段，不可加編號與句號）、「scrambleItems」與「options」（必須僅為 orderedSegments 打亂順序後的同一組 4 個詞段，絕不可添加干擾詞），以及「starSlot」（1~4 整數，對應 ★ 所在格位）；verifiedFullSentence 填寫 4 詞段拼回後的完整無空白日文句；questionReading 填寫完整句子平假名；questionTranslation 填寫流暢繁體中文翻譯；explanation 請用繁體中文具體說明這 4 個日文詞段「各自如何接續、誰修飾誰、助詞為什麼接在這裡」（嚴禁寫「請依修飾語置於被修飾語前及助詞接續順序判斷」這類罐頭廢話，亦不要自己寫選項編號 1/2/3/4、第幾格或 ★，系統會強制產生統一格式與正確的【正確順序】）。
+   - 【最重要欄位要求】：請務必填寫「orderedSegments」（嚴格依「①→②→③→④ 正確文法順序」填入 4 個互異且 100% 用於句中的純詞段，不可加編號與句號）、「scrambleItems」與「options」（必須僅為 orderedSegments 打亂順序後的同一組 4 個詞段，絕不可添加干擾詞），以及「starSlot」（1~4 整數，對應 ★ 所在格位）；verifiedFullSentence 填寫 4 詞段拼回後的完整無空白日文句；questionReading 填寫與完整句子 100% 逐字對應的平假名；questionTranslation 填寫自然流暢的繁體中文翻譯；explanation 請用繁體中文具體說明這 4 個日文詞段「各自如何接續、誰修飾誰、助詞為什麼接在這裡」（嚴禁寫「請依修飾語置於被修飾語前判斷」這類罐頭廢話，亦不要自己寫選項編號 1/2/3/4、第幾格或 ★，系統會強制產生統一格式與正確的【正確順序】）。
 5. 短文理解題 (type:"reading")：instruction 為「文章を読んで、次の問いに最も適した答えを選びなさい。」；每題 context 必須各自撰寫一篇 80~120 字完全獨立、不同生活或職場主題的日文短文（嚴禁重複相同句型模板），question 針對該短文提問。
+
+【輸出前自我驗證清單（Self-Check）】
+輸出 JSON 前，請逐題確認以下 4 項，任一不合格請當場修正：
+1. 把正確選項填回題幹後，是否為 100% 道地、無重複字、無缺字、未硬塞多餘助詞（如「の、」）的日文句子？
+2. （排序題）4 個選項是否 100% 全部出現在【完整句子】裡、依自然文節切分、且與題幹無重複？
+3. 【正確順序】中的第 3 格（★）或 starSlot 是否與答案索引及【文法解析】完全一致？
+4. questionReading 是否與完整句子逐字對應（外來語片假名與助詞無任何錯拼、亂碼，如「リチウムイオン電池」須為「りちうむいおんでんち」）？
 
 【嚴格規定】
 - 每一題都必須填寫 verifiedFullSentence（將正解代入題幹後的完整日文句），並自我檢查文法與接續完全無誤後再輸出。
 - 每一題的 options 必須是 4 個內容完全不重複的純文字選項（絕對不可有兩個相同選項，禁止 A./1. 等前綴，結尾不可加句號），correctAnswerIndex 為 0~3 並確切指向正解。
-- 每題必附 questionReading（完整句子平假名）、questionTranslation（繁中翻譯）與繁體中文 explanation（請直接引用正確日文詞彙解釋，嚴禁寫「故選 3」「應選 2」「第1個選項」等選項編號，因為系統會打亂選項順序）。
+- 每題必附 questionReading（逐字精準平假名）、questionTranslation（自然流暢繁中翻譯）與繁體中文 explanation（請直接引用正確日文詞彙解釋，嚴禁寫「故選 3」「應選 2」「第1個選項」等選項編號，因為系統會打亂選項順序）。
 - 嚴禁 Emoji 與程式碼字樣（禁止 \\n 字面值與反引號）。
 請直接回傳剛好 ${safeCount} 題的 JSON 陣列。`;
 
-  const generated = await callGeminiJson<any[]>(prompt, quizSchema, "測驗出題", QUIZ_TIMEOUT_MS);
+  const generated = await callGeminiJson<any[]>(prompt, quizSchema, "測驗出題", QUIZ_TIMEOUT_MS, {
+    systemInstruction: QUIZ_SYSTEM_INSTRUCTION,
+    temperature: 0.2,
+  });
   if (!Array.isArray(generated) || generated.length === 0) {
     throw new Error("未取得有效測驗題目，請稍後再試。");
   }

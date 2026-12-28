@@ -989,16 +989,20 @@ export const Quiz: React.FC<QuizProps> = ({ onExit }) => {
                   </div>
                   {!isReviewOrdering && (fq.readingGuide || fq.translation) && (
                     <div className="space-y-1 pb-2 border-b border-[#E9ECEF]">
-                      {fq.readingGuide && !q.explanation?.includes(fq.readingGuide) && (
-                        <p className="text-xs text-[#6C757D] font-jp">
-                          【整句讀音】：{fq.readingGuide}
-                        </p>
-                      )}
-                      {fq.translation && !q.explanation?.includes(fq.translation) && (
-                        <p className="text-xs sm:text-sm text-[#2B303A] font-medium">
-                          【中文翻譯】：{fq.translation}
-                        </p>
-                      )}
+                      {fq.readingGuide &&
+                        !q.explanation?.includes('【整句讀音】') &&
+                        !q.explanation?.includes(fq.readingGuide) && (
+                          <p className="text-xs text-[#6C757D] font-jp">
+                            【整句讀音】：{fq.readingGuide}
+                          </p>
+                        )}
+                      {fq.translation &&
+                        !q.explanation?.includes('【中文翻譯】') &&
+                        !q.explanation?.includes(fq.translation) && (
+                          <p className="text-xs sm:text-sm text-[#2B303A] font-medium">
+                            【中文翻譯】：{fq.translation}
+                          </p>
+                        )}
                     </div>
                   )}
                   <div>{stripCodeArtifacts(q.explanation)}</div>
@@ -1017,6 +1021,8 @@ export const Quiz: React.FC<QuizProps> = ({ onExit }) => {
   const userSelectedOption = userAnswers[currentIndex];
   const formattedQ = formatQuestionDisplay({
     ...currentQ,
+    questionReading: '',
+    questionTranslation: '',
     explanation: currentQ?.explanation,
     options: currentQ?.options,
   });
