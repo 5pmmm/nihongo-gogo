@@ -11,7 +11,7 @@ import {
 const PRIMARY_MODEL = "gemini-3.8-flash";
 const FALLBACK_MODEL = "gemini-3.5-flash-lite";
 const DEFAULT_TIMEOUT_MS = 20000;
-const QUIZ_TIMEOUT_MS = 40000;
+const QUIZ_TIMEOUT_MS = 50000;
 
 const QUIZ_SYSTEM_INSTRUCTION = `你是嚴謹的 JLPT 日語出題與校對專家。請在生成測驗題 JSON 時，嚴格遵守以下 6 大鐵則，並對每一題執行「輸出前自我檢查（Self-Check）」，有任何一項不合格必須當場修正後才能輸出：
 
@@ -29,15 +29,20 @@ const QUIZ_SYSTEM_INSTRUCTION = `你是嚴謹的 JLPT 日語出題與校對專�
 4. 假名讀音與中文翻譯必須 100% 精準：
    - questionReading 必須與完整還原後的句子逐字嚴格對應，外來語片假名必須忠實轉寫為對應平假名（例如「リチウムイオン電池」必須為「りちうむいおんでんち」，嚴禁錯拼為「りちうみおんできせる」），助詞讀音亦不可誤標（如「か」不可標成「じ」）。
    - questionTranslation 必須為自然流暢的繁體中文，不可生硬直譯或語氣矛盾。
-5. 解析說明格式統一且絕不矛盾：
-   - 排序題的 explanation 請具體說明 4 個日文碎片之間「誰修飾誰、為何接該助詞、如何順接回句尾」，嚴禁罐頭廢話（如「請依修飾語置於被修飾語前判斷」），也不要自行填寫選項編號 1~4 或 ★ 格位（系統會統一輸出【完整句子】【整句讀音】【中文翻譯】【正確順序】【★ 正確答案】【文法解析】）。
-   - 非排序題的 explanation 請直接引用正確日文詞彙，嚴禁寫「故選 3」「應選 2」「第 1 個選項」等編號。
+5. 嚴謹詳解規格（絕不可敷衍或遺漏任何選項）：
+   - 非排序題（單字、文法填空、閱讀理解）：
+     (a) answerKeyPoint（【正解關鍵】）：明確指出正確答案的詞性、接續規則（如動詞普通形／過去式後接什麼、自動詞／他動詞搭配什麼助詞）以及在此句中的核心語意。
+     (b) optionAnalysis（【選項逐一檢討】）：必須列出其餘 3 個錯誤選項逐一說明為何不能選（例如「『なのに』雖也表轉折，但前面只能接名詞或な形容詞，不能直接接動詞過去式『あった』」），不可略過任何一個錯誤選項。
+     (c) synonymComparison（【補充比較】）：若有近義詞或易混淆表達（如 のに/けれど、から/ので、に/で、ため/ように 等）必填，簡短比較語氣、接續或使用情境差異。
+   - 星號排序題：explanation 必填【接續結構詳解】，逐段解釋「為什麼前一段必須接在後一段前面」（修飾關係、助詞與動詞的搭配、接回句尾的原因），絕不可只給中文翻譯，也不要自己填寫選項編號 1~4 或 ★ 格位（系統會統一輸出【完整句子】【整句讀音】【中文翻譯】【正確順序】【★ 正確答案】【接續結構詳解】）。
+   - 禁止敷衍模板：嚴禁出現「依句意選擇最適合的答案」、「依修飾語置於被修飾語前判斷」、「其餘選項不符文意」這類沒有實質文法價值的通用廢話。
+   - 非排序題的文字欄位嚴禁自行寫「故選 3」「應選 2」「第 1 個選項」等編號（系統會依洗牌結果自動標註正確選項編號）。
 6. 輸出前強制自我檢查（Self-Check，每題必做）：
    - 檢查 1：把正確選項填回題幹後，是否為 100% 道地、無重複字、無缺字的日文句子？
    - 檢查 2：（填空題若取材自文章）是否保留原句結構而未硬塞不存在的助詞（如把「、」改成「の、」）？
    - 檢查 3：（排序題）4 個選項是否 100% 全部出現在完整句子裡、依自然文節切分、且與題幹無重複？
    - 檢查 4：questionReading 是否有任何假名拼錯或外來語漏音？
-   - 檢查 5：正確答案索引與【文法解析】內容是否完全一致、無矛盾？
+   - 檢查 5：非排序題是否完整填寫 answerKeyPoint 與 3 個錯誤選項的 optionAnalysis，且無敷衍模板與編號矛盾？
    若有任一項不合格，必須當場修正後再輸出最終 JSON。`;
 
 const getGeminiApiKey = (): string => {
@@ -507,7 +512,33 @@ const quizSchema = {
       questionTranslation: { type: Type.STRING, description: "自然流暢、語意無矛盾的完整句子繁體中文翻譯" },
       options: { type: Type.ARRAY, items: { type: Type.STRING }, description: "一般選擇題為 4 個互異純文字選項；重組題（ordering）必須「嚴格等於」orderedSegments 打亂後的 4 個完整句子碎片（100% 全部拼回句子，嚴禁塞入干擾詞），無 A/1 前綴、無結尾句號" },
       correctAnswerIndex: { type: Type.INTEGER, description: "正解索引 0~3" },
-      explanation: { type: Type.STRING, description: "繁體中文詳解（排序題請具體說明這 4 個日文碎片各自如何接續、誰修飾誰、為何接該助詞，禁止罐頭廢話，嚴禁寫出選項編號 1~4 或 ★ 位置，系統會統一產生【正確順序】與標準格式）" },
+      explanation: { type: Type.STRING, description: "繁體中文詳解。排序題必填【接續結構詳解】：逐段說明「為什麼前一段必須接在後一段前面」（修飾關係、助詞與動詞搭配、接回句尾的原因），嚴禁只給翻譯或罐頭廢話，嚴禁寫選項編號 1~4 或 ★；非排序題請搭配 answerKeyPoint、optionAnalysis 與 synonymComparison 完整撰寫" },
+      answerKeyPoint: {
+        type: Type.STRING,
+        description: "僅非排序題（vocab／grammar／reading）必填：【正解關鍵】內容，明確指出正確答案的詞性、接續規則（如動詞普通形／過去式後接什麼、自動詞／他動詞搭配什麼助詞）以及在此句中的核心語意；禁止寫選項編號與罐頭廢話",
+      },
+      optionAnalysis: {
+        type: Type.ARRAY,
+        description: "僅非排序題（vocab／grammar／reading）必填：【選項逐一檢討】，必須列出其餘 3 個錯誤選項逐一說明為何不能選（不可遺漏任何一個錯誤選項，禁止敷衍套話）",
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            optionText: {
+              type: Type.STRING,
+              description: "錯誤選項的純文字（須與 options 內文字完全一致，無編號前綴）",
+            },
+            reason: {
+              type: Type.STRING,
+              description: "具體說明此選項為何不能選（例如詞性／接續限制／自動詞與他動詞搭配／讀音錯誤／原文事實不符等）",
+            },
+          },
+          required: ["optionText", "reason"],
+        },
+      },
+      synonymComparison: {
+        type: Type.STRING,
+        description: "選填（若選項或題目含近義詞／易混淆詞如 のに/けれど、から/ので、に/で、ため/ように 時必填）：【補充比較】內容，簡短比較兩者在語氣、接續或使用情境上的細微差異；無則留空字串",
+      },
     },
     required: [
       "id",
@@ -1397,10 +1428,130 @@ const isCannedOrderingExplanation = (text: string): boolean => {
   return (
     !text ||
     /請依修飾語置於被修飾語前/.test(text) ||
+    /依修飾語置於被修飾語前判斷/.test(text) ||
     /請依日語修飾與助詞接續規則/.test(text) ||
     /依日語修飾與助詞接續順序排列/.test(text) ||
-    /請依日語語序|依日文文法順序排列|請根據句意排列|依修飾語在前/.test(text)
+    /請依日語語序|依日文文法順序排列|請根據句意排列|依修飾語在前/.test(text) ||
+    /依句意選擇最適合的答案|請依句意判斷|其餘選項不符文意/.test(text)
   );
+};
+
+const isCannedGeneralExplanation = (text: string): boolean => {
+  const t = String(text || "").trim();
+  if (!t) return true;
+  return /^(?:依句意選擇最適合的答案|請依句意判斷|符合句意|不符句意|不合文意|其餘選項不符文意|依上下文選擇|最符合語意)[。．.\s]*$/.test(t);
+};
+
+const formatNonOrderingExplanation = (
+  rawQ: any,
+  finalOptions: string[],
+  finalIdx: number,
+  qType: "vocab" | "grammar" | "reading",
+  questionText: string,
+  instructionStr: string
+): string => {
+  const correctOpt = finalOptions[finalIdx] || "";
+  const rawExp = sanitizeNonOrderingExplanationOptionRefs(
+    String(rawQ?.explanation || "").trim(),
+    finalIdx,
+    correctOpt
+  );
+  const rawKeyPoint = sanitizeNonOrderingExplanationOptionRefs(
+    String(rawQ?.answerKeyPoint || "").trim(),
+    finalIdx,
+    correctOpt
+  )
+    .replace(/^【?正解關鍵】?[:：]?\s*/, "")
+    .trim();
+
+  const keyPointText =
+    rawKeyPoint && !isCannedGeneralExplanation(rawKeyPoint)
+      ? rawKeyPoint
+      : rawExp && !isCannedGeneralExplanation(rawExp)
+      ? rawExp
+      : `正解為「${correctOpt}」，須符合本題詞性與接續搭配。`;
+
+  // 以正規化選項文字對應，徹底避免選項洗牌後編號與檢討內容錯位
+  const analysisMap = new Map<string, string>();
+  if (Array.isArray(rawQ?.optionAnalysis)) {
+    for (const item of rawQ.optionAnalysis) {
+      if (!item || typeof item !== "object") continue;
+      const optKey = normalizeOptionCompareKey(String(item.optionText || ""));
+      let reason = sanitizeNonOrderingExplanationOptionRefs(
+        String(item.reason || "").trim(),
+        finalIdx,
+        correctOpt
+      )
+        .replace(/^(?:[1-4][.、)\s]+|・\s*)/, "")
+        .replace(/^【?選項逐一檢討】?[:：]?\s*/, "")
+        .trim();
+      if (optKey && reason && !isCannedGeneralExplanation(reason)) {
+        analysisMap.set(optKey, reason);
+      }
+    }
+  }
+
+  const isKanjiReading =
+    instructionStr.includes("読み方") ||
+    instructionStr.includes("読み") ||
+    instructionStr.includes("拼音");
+  const targetMatch = questionText.match(/【([^】]+)】/);
+  const targetWord = String(rawQ?.targetWord || targetMatch?.[1] || "").trim();
+
+  const reviewLines: string[] = [];
+  for (let i = 0; i < finalOptions.length; i++) {
+    if (i === finalIdx) continue;
+    const wrongOpt = finalOptions[i];
+    const key = normalizeOptionCompareKey(wrongOpt);
+    let reason = analysisMap.get(key) || "";
+
+    if (!reason) {
+      // 若 AI 漏寫該錯誤選項，嘗試從備援 explanation 中擷取提及該選項的句子
+      const sentences = rawExp
+        .split(/(?:\n+|(?<=[。！？]))/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const hit = sentences.find(
+        (s) => s.includes(wrongOpt) && !isCannedGeneralExplanation(s) && s !== keyPointText
+      );
+      if (hit) {
+        reason = hit;
+      }
+    }
+
+    if (!reason) {
+      if (isKanjiReading && targetWord) {
+        reason = `非「${targetWord}」的正確讀音（正確讀音為「${correctOpt}」），請留意長短音、清濁音或音訓讀差異。`;
+      } else if (qType === "reading") {
+        reason = `與短文陳述的事實或推論邏輯不符，故無法作為本題答案。`;
+      } else if (qType === "grammar") {
+        reason = `代入本句後在接續規則、助詞格位或語態上與前後文不相容，應改用「${correctOpt}」。`;
+      } else {
+        reason = `詞義或搭配用法與本句上下文語境不相符，應使用「${correctOpt}」。`;
+      }
+    }
+
+    reviewLines.push(`・${i + 1}. ${wrongOpt}：${reason}`);
+  }
+
+  const lines: string[] = [`【正解關鍵】：${keyPointText}`];
+  if (reviewLines.length > 0) {
+    lines.push("【選項逐一檢討】：");
+    lines.push(...reviewLines);
+  }
+
+  const rawComparison = sanitizeNonOrderingExplanationOptionRefs(
+    String(rawQ?.synonymComparison || "").trim(),
+    finalIdx,
+    correctOpt
+  )
+    .replace(/^【?補充比較】?[:：]?\s*/, "")
+    .trim();
+  if (rawComparison && !isCannedGeneralExplanation(rawComparison)) {
+    lines.push(`【補充比較】：${rawComparison}`);
+  }
+
+  return lines.join("\n");
 };
 
 const katakanaToHiragana = (text: string): string =>
@@ -1594,7 +1745,7 @@ const cleanOrderingGrammarExplanation = (rawExplanation: string): string => {
     if (isCannedOrderingExplanation(chunk)) continue;
 
     const cleanedChunk = chunk
-      .replace(/^【?文法解析】?[:：]?\s*/, "")
+      .replace(/^【?(?:文法解析|接續結構詳解)】?[:：]?\s*/, "")
       .trim();
 
     if (cleanedChunk) {
@@ -2501,7 +2652,7 @@ const normalizeQuizQuestions = (list: any[], articleTexts: string[] = []): QuizQ
         explanationLines.push(
           `【★ 正確答案】：第 ${starSlotIdx + 1} 格（★）為「${starOptionNum}. ${starAnswerText}」`
         );
-        explanationLines.push(`【文法解析】：${finalGrammarNote}`);
+        explanationLines.push(`【接續結構詳解】：${finalGrammarNote}`);
 
         return {
           ...q,
@@ -2565,7 +2716,7 @@ const normalizeQuizQuestions = (list: any[], articleTexts: string[] = []): QuizQ
         `【★ 正確答案】：第 ${starSlotIdx + 1} 格（★）為「${starIdxInFallback + 1}. ${starAnswerFallback}」`
       );
       fallbackExplanationParts.push(
-        `【文法解析】：${cleanRawExp && cleanRawExp.length >= 12 ? cleanRawExp : concreteGrammarFallback}`
+        `【接續結構詳解】：${cleanRawExp && cleanRawExp.length >= 12 ? cleanRawExp : concreteGrammarFallback}`
       );
 
       return {
@@ -2684,15 +2835,22 @@ const normalizeQuizQuestions = (list: any[], articleTexts: string[] = []): QuizQ
       normalizedContext = ensureReadingContextUnderline(normalizedContext, normalizedQuestion);
     }
 
-    const syncedExplanation = sanitizeNonOrderingExplanationOptionRefs(
-      String(q.explanation || ""),
+    const formattedExplanation = formatNonOrderingExplanation(
+      rawQ,
+      finalOptions,
       finalIdx,
-      correctOpt
+      qType,
+      normalizedQuestion,
+      instructionStr
     );
     const sanitizedReading = sanitizeQuestionReading(
       String(q.questionReading || ""),
       verifiedSentenceStr || normalizedQuestion
     );
+
+    delete q.answerKeyPoint;
+    delete q.optionAnalysis;
+    delete q.synonymComparison;
 
     return {
       ...q,
@@ -2704,7 +2862,7 @@ const normalizeQuizQuestions = (list: any[], articleTexts: string[] = []): QuizQ
       options: finalOptions,
       correctAnswerIndex: finalIdx,
       answer: finalIdx,
-      explanation: syncedExplanation,
+      explanation: formattedExplanation,
     };
   });
 };
@@ -2751,20 +2909,29 @@ ${distributionNote}
    - 【防劇透鐵則】：絕對禁止將 orderedSegments 的詞段文字填入 ①、②、③★、④ 之間或 ④ 的後方。
    - 【自然文節切分鐵則（嚴禁助詞跨格黏貼）】：4 個詞段必須依照「自然的日文文節／語意單位」切分，助詞與接續助詞（如 なら、たら、から、ので、のに、けど、けれど、ながら、ばかり、だけ、まで、が、を、に、へ、で、と、の、は、も 等）必須附著在前詞尾端，嚴禁拆開並黏到下一個選項開頭！例如應切為「買うなら」＋「どのような」（嚴禁錯切為「買う」＋「ならどのような」）；應切為「雨が降ったので」＋「中止になった」（嚴禁錯切為「雨が降った」＋「ので中止になった」）；應切為「友達と」＋「映画を見る」（嚴禁錯切為「友達」＋「と映画を見る」）。
    - 【唯一解嚴格規範】：4 個詞段在文法與語意上僅能有 1 種合法順序，嚴禁可互相對調的並列詞或無前文的對稱比較句。
-   - 【最重要欄位要求】：請務必填寫「orderedSegments」（嚴格依「①→②→③→④ 正確文法順序」填入 4 個互異且 100% 用於句中的純詞段，不可加編號與句號）、「scrambleItems」與「options」（必須僅為 orderedSegments 打亂順序後的同一組 4 個詞段，絕不可添加干擾詞），以及「starSlot」（1~4 整數，對應 ★ 所在格位）；verifiedFullSentence 填寫 4 詞段拼回後的完整無空白日文句；questionReading 填寫與完整句子 100% 逐字對應的平假名；questionTranslation 填寫自然流暢的繁體中文翻譯；explanation 請用繁體中文具體說明這 4 個日文詞段「各自如何接續、誰修飾誰、助詞為什麼接在這裡」（嚴禁寫「請依修飾語置於被修飾語前判斷」這類罐頭廢話，亦不要自己寫選項編號 1/2/3/4、第幾格或 ★，系統會強制產生統一格式與正確的【正確順序】）。
+   - 【最重要欄位要求】：請務必填寫「orderedSegments」（嚴格依「①→②→③→④ 正確文法順序」填入 4 個互異且 100% 用於句中的純詞段，不可加編號與句號）、「scrambleItems」與「options」（必須僅為 orderedSegments 打亂順序後的同一組 4 個詞段，絕不可添加干擾詞），以及「starSlot」（1~4 整數，對應 ★ 所在格位）；verifiedFullSentence 填寫 4 詞段拼回後的完整無空白日文句；questionReading 填寫與完整句子 100% 逐字對應的平假名；questionTranslation 填寫自然流暢的繁體中文翻譯；explanation 請用繁體中文撰寫【接續結構詳解】，逐段具體解釋「為什麼前一段必須接在後一段前面」（如修飾關係、助詞與動詞的搭配、為何接回句尾），嚴禁只給整句翻譯或罐頭廢話（如「依修飾語置於被修飾語前判斷」），亦不要自己寫選項編號 1/2/3/4、第幾格或 ★，系統會強制產生統一格式與正確的【正確順序】。
 5. 短文理解題 (type:"reading")：instruction 為「文章を読んで、次の問いに最も適した答えを選びなさい。」；每題 context 必須各自撰寫一篇 80~120 字完全獨立、不同生活或職場主題的日文短文（嚴禁重複相同句型模板），question 針對該短文提問。
 
+【嚴謹詳解輸出規範（所有題型必遵）】
+- 非排序題（單字、文法助詞、閱讀理解）：
+  1. answerKeyPoint（【正解關鍵】）：明確指出正解的詞性、接續規則（如動詞普通形／過去式後接什麼、自動詞／他動詞搭配什麼助詞）與此句核心語意。
+  2. optionAnalysis（【選項逐一檢討】）：必須列出其餘 3 個錯誤選項（optionText 與 options 完全一致）並逐一說明為何不能選（例如：「『なのに』雖也表轉折，但前面只能接名詞或な形容詞，不能直接接動詞過去式『あった』」），不可遺漏任何一個錯誤選項。
+  3. synonymComparison（【補充比較】）：若有近義詞或易混淆表達（如 のに/けれど、から/ので、に/で 等）必填，簡短比較語氣、接續或使用情境差異。
+- 星號排序題：explanation 必須逐段解釋各詞段為何依序相接，禁止只寫翻譯。
+- 嚴禁敷衍模板：禁止輸出「依句意選擇最適合的答案」、「依修飾語置於被修飾語前判斷」、「其餘選項不符文意」等空泛廢話。
+
 【輸出前自我驗證清單（Self-Check）】
-輸出 JSON 前，請逐題確認以下 4 項，任一不合格請當場修正：
+輸出 JSON 前，請逐題確認以下 5 項，任一不合格請當場修正：
 1. 把正確選項填回題幹後，是否為 100% 道地、無重複字、無缺字、未硬塞多餘助詞（如「の、」）的日文句子？
 2. （排序題）4 個選項是否 100% 全部出現在【完整句子】裡、依自然文節切分、且與題幹無重複？
-3. 【正確順序】中的第 3 格（★）或 starSlot 是否與答案索引及【文法解析】完全一致？
+3. 【正確順序】中的第 3 格（★）或 starSlot 是否與答案索引及【接續結構詳解】完全一致？
 4. questionReading 是否與完整句子逐字對應（外來語片假名與助詞無任何錯拼、亂碼，如「リチウムイオン電池」須為「りちうむいおんでんち」）？
+5. 非排序題是否完整填寫 answerKeyPoint 與全部 3 個錯誤選項的 optionAnalysis，且不含敷衍模板或錯誤編號？
 
 【嚴格規定】
 - 每一題都必須填寫 verifiedFullSentence（將正解代入題幹後的完整日文句），並自我檢查文法與接續完全無誤後再輸出。
 - 每一題的 options 必須是 4 個內容完全不重複的純文字選項（絕對不可有兩個相同選項，禁止 A./1. 等前綴，結尾不可加句號），correctAnswerIndex 為 0~3 並確切指向正解。
-- 每題必附 questionReading（逐字精準平假名）、questionTranslation（自然流暢繁中翻譯）與繁體中文 explanation（請直接引用正確日文詞彙解釋，嚴禁寫「故選 3」「應選 2」「第1個選項」等選項編號，因為系統會打亂選項順序）。
+- 每題必附 questionReading（逐字精準平假名）、questionTranslation（自然流暢繁中翻譯）與嚴謹繁體中文詳解（直接引用日文詞彙解釋，嚴禁寫「故選 3」「應選 2」「第1個選項」等選項編號，因為系統會打亂選項順序）。
 - 嚴禁 Emoji 與程式碼字樣（禁止 \\n 字面值與反引號）。
 請直接回傳剛好 ${safeCount} 題的 JSON 陣列。`;
 
